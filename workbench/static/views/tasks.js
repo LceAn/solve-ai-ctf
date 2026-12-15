@@ -1,7 +1,7 @@
 /* ---------------- ③b 运行任务 ---------------- */
 import { S } from "../state.js";
 import { $, $$, esc, toast } from "../ui.js";
-import { api, authHeaders } from "../api.js";
+import { api, authHeaders, apiFetch } from "../api.js";
 import { agentColor } from "./board2.js";
 
 export const TaskUI = { selected: null, timer: null };
@@ -65,8 +65,8 @@ export async function renderTasks() {
     $("#sandboxState").innerHTML = (s.docker_ok
       ? (s.image_ok
           ? `✓ Docker ${esc(s.docker_ver)} · 按类别选镜像（${Object.keys(s.images || {}).length} 类） · 网络默认 <code>${esc(s.network)}</code>`
-          : `⚠ Docker ${esc(s.docker_ver)} 正常，但镜像 <code>${esc(s.image)}</code> 未构建（见 docker/README.md）`)
-      : "⚠ Docker 不可达：沙箱执行不可用") + `<br>模型网关：${gw}`;
+          : `⚠ Docker ${esc(s.docker_ver)} 正常，但镜像 <code>${esc(s.image)}</code> 未构建（到「环境」页构建，或见 docker/README.md）`)
+      : `⚠ Docker 引擎没有在运行：沙箱执行不可用 —— ${esc(s.docker_hint || "请先启动 Docker Desktop")}`) + `<br>模型网关：${gw}`;
   }).catch(() => {});
   const list = $("#taskList");
   const rows = data.tasks.filter((t) => !S.dir || t.dir === S.dir);
@@ -88,7 +88,7 @@ export async function renderTasks() {
     const id = b.dataset.retry;
     const task = (data.tasks || []).find((x) => x.id === id);
     if (!task) return;
-    const r = await fetch("/api/task/start", { method: "POST",
+    const r = await apiFetch("/api/task/start", { method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ dir: task.dir, slug: task.slug, sandbox: !!task.sandbox }) })
       .then((x) => x.json()).catch((err) => ({ ok: false, error: String(err) }));
@@ -98,7 +98,7 @@ export async function renderTasks() {
   $$("#taskList button[data-stop]").forEach((b) => b.onclick = async (e) => {
     e.stopPropagation();
     if (!confirm("确认停止该任务？")) return;
-    await fetch("/api/task/stop", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    await apiFetch("/api/task/stop", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ id: b.dataset.stop }) });
     renderTasks();
   });
@@ -119,7 +119,7 @@ export async function startTask(demo = false) {
   else if (startBtn) startBtn.disabled = true;
   let r;
   try {
-    const res = await fetch("/api/task/start", { method: "POST",
+    const res = await apiFetch("/api/task/start", { method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ dir: S.dir, slug, agent: $("#taskAgent").value.trim(),
                              demo,

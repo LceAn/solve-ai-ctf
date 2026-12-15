@@ -19,15 +19,12 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
+REPO_DIR = Path(__file__).resolve().parents[1]          # solve-ai-ctf/
 
 ROOT = DEFAULT_ROOT
-SCRIPTS_DIR = ROOT / "solve-ai-ctf" / "scripts"
+# 脚本/静态目录只跟代码走，不跟数据根走（数据根可被测试指到临时目录）
+SCRIPTS_DIR = REPO_DIR / "scripts"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-COMPETITIONS_DIR = ROOT / "比赛"
-# Optional CLI-selected competition.  The browser still receives a sensible
-# configured-first fallback when this is empty or points at a missing folder.
-_default_competition = ""
-
 COMPETITIONS_DIR = ROOT / "比赛"
 # Optional CLI-selected competition.  The browser still receives a sensible
 # configured-first fallback when this is empty or points at a missing folder.
@@ -36,6 +33,24 @@ _default_competition = ""
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_BODY_BYTES = 1024 * 1024
 EVENTS_TAIL = 300
+
+
+def changelog_version() -> tuple[str, bool]:
+    """从 CHANGELOG 取最新版本段，以及 Unreleased 段里是否还有未发版的内容。
+
+    启动横幅与关于页共用：没有 git tag 的环境（本地备份仓、解压包）两边报同一个版本号，
+    而不是各写一个会过期的字面量。
+    """
+    try:
+        text = (REPO_DIR / "CHANGELOG.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "", False
+    latest = re.search(r"^## \[(v[^\]]+)\]", text, re.M)
+    if not latest:
+        return "", False
+    unreleased = re.search(r"^## \[Unreleased\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+    return latest.group(1), bool(unreleased and unreleased.group(1).strip())
+_DATA_DIR_FROM_ENV = bool(os.environ.get("WB_DATA_DIR"))   # 用户显式指定的数据目录优先
 # 运行时状态（wb_http main 启动时写入；wb_routes/wb_sandbox 只读）
 RUNTIME: dict = {"port": 8787, "auth_token": "", "verbose": False}
 
@@ -52,9 +67,16 @@ def configure(root: Path | None = None, scripts: Path | None = None,
     """允许测试把数据根指向临时目录，而脚本/静态目录仍用真实资产。"""
     global ROOT, SCRIPTS_DIR, STATIC_DIR, COMPETITIONS_DIR
     global CASE_STATUSES, HYPOTHESIS_STATUSES, OUTCOMES, CANDIDATE_STATUSES
+    if root is None and not (ROOT / "比赛").is_dir() and (REPO_DIR / "比赛").is_dir():
+        # 独立仓库布局（solve-ai-ctf/ 本身是仓库根，比赛/ 在它里面）且直接跑 server.py：
+        # 默认 ROOT 落在仓库上一级，比赛目录找不到——自动纠正到仓库根。
+        root = REPO_DIR
     if root is not None:
         ROOT = Path(root)
         COMPETITIONS_DIR = ROOT / "比赛"
+        if not _DATA_DIR_FROM_ENV:
+            # 让子进程脚本（env_builder / kb_search…）与本进程用同一个数据目录
+            os.environ["WB_DATA_DIR"] = str(ROOT / "workbench-data")
     if scripts is not None:
         SCRIPTS_DIR = Path(scripts)
     if static is not None:
@@ -74,6 +96,17 @@ configure()
 
 
 # ---------------------------------------------------------------- utilities
+
+
+def data_dir() -> Path:
+    """运行态数据目录 workbench-data/——全仓唯一口径。
+
+    此前各模块各算各的（wb_* 用 ROOT、env_builder/kb_search 用仓库内路径），工作区
+    布局下 ROOT 是仓库上一级，于是 registry.json「网页保存的」和「push 读的」不是同一份。
+    环境变量 WB_DATA_DIR 可覆盖；run_script 会把它传给所有子进程脚本。
+    """
+    env = os.environ.get("WB_DATA_DIR")
+    return Path(env) if env else ROOT / "workbench-data"
 
 
 def read_json(path: Path, default):
@@ -106,6 +139,16 @@ def lan_token(root: Path) -> str:
     return tok
 
 
+def within(base: Path, target: Path) -> bool:
+    """target 是否位于 base 之内（按路径分量比较，不用字符串前缀——
+    `str.startswith` 会被同前缀的兄弟目录绕过：base=/x/doc 可放进 /x/doc_secret）。"""
+    try:
+        target.resolve().relative_to(base.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 def safe_join(base: Path, rel: str) -> Path | None:
     """把相对路径限制在 base 之内，防目录穿越。"""
     if not rel:
@@ -126,6 +169,7 @@ def run_script(argv: list[str], timeout: int = 180) -> dict:
             [sys.executable, *argv],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, cwd=str(ROOT),
+            env={**os.environ, "WB_DATA_DIR": str(data_dir())},
         )
         return {"exit": proc.returncode,
                 "stdout": proc.stdout[-20000:],
@@ -178,10 +222,154 @@ def select_default_competition(items: list[dict], requested: str = "") -> str:
     return str(items[0].get("dir") or "") if items else ""
 
 
+# ---------------------------------------------------------------- 文件夹建赛约定
+# 比赛/<比赛>/<分类>/<题目>/  ——一级 = 比赛、二级 = 分类、三级 = 题目。
+
+CATEGORY_ALIASES = {
+    "crypto": "crypto", "密码": "crypto", "密码学": "crypto", "cryptography": "crypto",
+    "pwn": "pwn", "binary": "pwn", "二进制": "pwn",
+    "web": "web", "网站": "web",
+    "reverse": "reverse", "re": "reverse", "rev": "reverse", "逆向": "reverse",
+    "forensics": "forensics", "forensic": "forensics", "取证": "forensics", "隐写": "forensics",
+    "stego": "forensics",
+    "misc": "misc", "杂项": "misc",
+    "ai": "ai", "ml": "ai", "llm": "ai", "人工智能": "ai",
+}
+KNOWN_CATEGORIES = ("crypto", "pwn", "web", "reverse", "forensics", "misc", "ai")
+# 比赛目录下不是分类的固有子目录
+NON_CATEGORY_DIRS = {"cases", "artifacts", "docs", "env", "scratch", "inbox", "交付",
+                     "比赛文档", "writeups", "attachments", ".done"}
+
+
+def normalize_category(name: str) -> str | None:
+    """分类目录名 → 标准类别；认不出返回 None（由调用方决定归 misc 还是忽略）。
+
+    精确别名优先；否则接受「别名 + 分隔符/数字」的写法（web-入门、crypto1、reverse_硬核）。
+    """
+    key = str(name or "").strip().lower()
+    if key in CATEGORY_ALIASES:
+        return CATEGORY_ALIASES[key]
+    for alias in sorted(CATEGORY_ALIASES, key=len, reverse=True):   # 长别名优先（reverse 先于 re）
+        if len(key) > len(alias) and key.startswith(alias) and key[len(alias)] in "-_ 0123456789":
+            return CATEGORY_ALIASES[alias]
+    return None
+
+
+def make_slug(name: str, taken: set | None = None) -> str:
+    """题目 slug：ASCII、稳定、可读、唯一。
+
+    Docker 容器名 / 镜像名 / env spec 只接受 [A-Za-z0-9][A-Za-z0-9_.-]*——中文 slug
+    （旧的文件夹导入与 inbox 导入都会产生）会让开环境、构建镜像全线报错。
+    规则：名字里的 ASCII 字母数字段用 _ 连接；含非 ASCII 字符时追加名字的稳定短哈希，
+    保证唯一且重扫可识别（"RSA分析题" → rsa_3f2a1c，"栈溢出入门" → ch_9be01d）。
+    taken 传入已注册 slug 集合时，冲突自动加序号。
+    """
+    import hashlib
+    part = re.sub(r"[^A-Za-z0-9]+", "_", str(name or "")).strip("_").lower()[:32].strip("_")
+    if re.search(r"[^\x00-\x7f]", str(name or "")):
+        digest = hashlib.sha1(str(name or "").strip().encode("utf-8")).hexdigest()[:6]
+        base = f"{part}_{digest}" if part else f"ch_{digest}"
+    else:
+        base = part or "chall"
+    slug = base[:48]
+    if taken:
+        n = 2
+        while slug in taken:
+            tail = f"_{n}"
+            slug = base[:48 - len(tail)] + tail
+            n += 1
+    return slug
+
+
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                 *(f"LPT{i}" for i in range(1, 10))}
+_DIR_BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def safe_dir_name(name: str) -> str:
+    """由比赛名生成目录名：允许中文与空格（与既有 比赛/2608 ISG 等一致），只去危险字符。"""
+    cleaned = _DIR_BAD_CHARS.sub(" ", str(name or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")[:60]
+    return cleaned
+
+
+def check_dir_name(dir_name: str) -> str:
+    """校验比赛目录名；不合法抛 ValueError，合法返回原值。"""
+    d = str(dir_name or "").strip()
+    if not d or len(d) > 80:
+        raise ValueError("目录名长度须为 1–80 个字符")
+    if _DIR_BAD_CHARS.search(d) or d in (".", "..") or d.startswith("."):
+        raise ValueError(f"目录名不合法：{d}（不能含 / \\ : * ? \" < > |，不能以 . 开头）")
+    if d.split(".")[0].upper() in _WIN_RESERVED:
+        raise ValueError(f"目录名是系统保留名：{d}")
+    if d.rstrip(".") != d:
+        raise ValueError(f"目录名不能以 . 结尾：{d}")
+    return d
+
+
+def is_category_dir(path: Path, strict: bool = True) -> bool:
+    """二级目录是否「像分类」：里面至少有一个题目子目录。
+
+    strict=True（自动发现用）：目录名还必须是已知类别——历史归档里的「比赛文档」之类
+    不会被误判成分类。strict=False（用户点名导入用）：未知类别名归 misc。
+    """
+    if not path.is_dir() or path.name.startswith((".", "_")) or path.name in NON_CATEGORY_DIRS:
+        return False
+    if strict and normalize_category(path.name) is None:
+        return False
+    return any(p.is_dir() and not p.name.startswith((".", "_")) for p in path.iterdir())
+
+
+def scan_folder_tree(comp_dir: Path, strict: bool = True) -> list[dict]:
+    """只读扫描 比赛/<comp>/ 的「分类/题目」目录树，返回待导入清单。
+
+    每项：{"category", "category_dir", "challenges": [{"name", "path"}]}。
+    """
+    out: list[dict] = []
+    if not comp_dir.is_dir():
+        return out
+    for cat_dir in sorted(comp_dir.iterdir(), key=lambda p: p.name.lower()):
+        if not is_category_dir(cat_dir, strict=strict):
+            continue
+        items = [{"name": ch.name, "path": ch}
+                 for ch in sorted(cat_dir.iterdir(), key=lambda p: p.name.lower())
+                 if ch.is_dir() and not ch.name.startswith((".", "_"))]
+        if items:
+            out.append({"category": normalize_category(cat_dir.name) or "misc",
+                        "category_dir": cat_dir.name, "challenges": items})
+    return out
+
+
 def resolve_competition(dir_name: str) -> Path | None:
     if not dir_name:
         return None
     return safe_join(COMPETITIONS_DIR, dir_name)
+
+
+def find_competition_for_slug(slug: str, prefer: str = "") -> Path | None:
+    """按题目 slug 反查所属比赛目录：指定/默认比赛优先，其次逐个已初始化的比赛。
+
+    agent 网关的认领、环境等接口按 slug 工作、不带 dir；多比赛并存时题在哪个比赛
+    目录下不该让调用方猜。找不到返回 None。
+    """
+    slug = str(slug or "").strip()
+    if not slug or not COMPETITIONS_DIR.is_dir():
+        return None
+    ordered: list[Path] = []
+    for name in (prefer, str(_default_competition or "")):
+        if name:
+            p = resolve_competition(name)
+            if p and p.is_dir() and p not in ordered:
+                ordered.append(p)
+    for d in sorted(COMPETITIONS_DIR.iterdir(), key=lambda x: x.name.lower()):
+        if d.is_dir() and not d.name.startswith(".") and (d / "competition.json").is_file() \
+                and d not in ordered:
+            ordered.append(d)
+    for comp in ordered:
+        if any(c.get("slug") == slug
+               for c in (read_json(comp / "competition.json", {}) or {}).get("challenges", [])):
+            return comp
+    return None
 
 
 def case_summary(comp_dir: Path, case_dir_rel: str) -> dict:
@@ -334,6 +522,13 @@ def competition_view(comp_dir: Path) -> dict:
                 sig.append(cj.stat().st_mtime_ns)
             except OSError:
                 sig.append(0)
+    # 目录本身的 mtime：用户在文件管理器里新增/删除「分类/题目」子目录时缓存要失效
+    if not (comp_dir / "competition.json").exists():
+        for d in [comp_dir, *(p for p in comp_dir.iterdir() if p.is_dir())]:
+            try:
+                sig.append(d.stat().st_mtime_ns)
+            except OSError:
+                sig.append(0)
     # R182：协作网关（认领/交接）变化也要反映到缓存的视图里
     try:
         sig.append((ROOT / "workbench-data" / "agent-gateway.json").stat().st_mtime_ns)
@@ -395,6 +590,20 @@ def competition_view(comp_dir: Path) -> dict:
             "candidate_statuses": CANDIDATE_STATUSES,
         },
     }
+    if cfg is None:
+        # 未初始化目录的开局指引：有没有可导入的「分类/题目」目录树、有没有游离的 case
+        try:
+            cats: dict[str, int] = {}
+            for t in scan_folder_tree(comp_dir, strict=False):
+                cats[t["category"]] = cats.get(t["category"], 0) + len(t["challenges"])
+        except OSError:
+            cats = {}
+        orphans = 0
+        if cases_dir.is_dir():
+            orphans = sum(1 for p in cases_dir.iterdir() if (p / "case.json").is_file())
+        view["setup"] = {"pending_import": sum(cats.values()), "categories": cats,
+                         "orphan_cases": orphans,
+                         "inbox": (comp_dir / "inbox").is_dir()}
     _VIEW_CACHE[key] = {"sig": sig, "view": view}
     return view
 
@@ -442,15 +651,23 @@ def build_prompt(comp_dir: Path, slug: str, style: str = "continue") -> str:
         pb = {"crypto": "crypto", "reverse": "reverse", "pwn": "pwn",
               "web": "ai", "misc": "misc", "forensics": "forensics"}.get(cat)
         kb_lines = []
+
+        def _kb_hits(query: str, category: str | None, top: int) -> list:
+            # kb_search 返回 {"hits": [...], "exit": n}——此前被当成 list 遍历，拿到的是
+            # 键名字符串，h.get() 必抛并被下面的 except 吞掉：知识库注入 100% 静默失效
+            res = kb_search(query, category, top)
+            return list(res.get("hits") or []) if isinstance(res, dict) else []
+
         if pb:
-            for h in kb_search(str(entry.get("name", slug))[:40], pb, 3):
+            for h in _kb_hits(str(entry.get("name", slug))[:40], pb, 3) or \
+                    _kb_hits(str(desc or "")[:40], pb, 3):
                 ctx = " / ".join(x.strip() for x in (h.get("context") or []) if x.strip())[:150]
-                kb_lines.append(f"- [{h.get('file')}:{h.get('line_no')}] {ctx}")
+                kb_lines.append(f"- [{h.get('file')}:{h.get('line')}] {ctx}")
         kw_query = (str(desc or "") or str(entry.get("name", slug)))[:40].strip()
         if kw_query:
-            for h in kb_search(kw_query, None, 2):
+            for h in _kb_hits(kw_query, None, 2):
                 ctx = " / ".join(x.strip() for x in (h.get("context") or []) if x.strip())[:150]
-                kb_lines.append(f"- [{h.get('file')}:{h.get('line_no')}] {ctx}")
+                kb_lines.append(f"- [{h.get('file')}:{h.get('line')}] {ctx}")
         if kb_lines:
             sections.append(["## 知识库命中（自动检索，供开局参考）"] + kb_lines[:5])
     except Exception:  # noqa: BLE001  知识库注入失败不影响提示词主流程
@@ -532,7 +749,8 @@ def build_prompt(comp_dir: Path, slug: str, style: str = "continue") -> str:
 KB_LINE = re.compile(r"^(.+\.md):(\d+) score=([\d\.]+)$")
 
 
-def kb_search(query: str, category: str | None, top: int) -> list[dict]:
+def kb_search(query: str, category: str | None, top: int) -> dict:
+    """检索知识库；返回 {"hits": [{file, line, score, context[]}], "exit": n}。"""
     argv = [SCRIPTS_DIR / "kb_search.py", query, "--top", str(max(1, min(top, 30)))]
     if category:
         argv += ["--category", category]

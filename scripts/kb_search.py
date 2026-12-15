@@ -8,7 +8,6 @@ import json
 import os
 import re
 import sys
-import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -236,7 +235,11 @@ def cmd_search(args) -> int:
     return 0
 
 def _log_path() -> Path:
-    return Path(__file__).resolve().parents[1] / "workbench-data" / "kb_queries.jsonl"
+    # 工作区布局下数据根（wb_core.ROOT）在仓库上一级：由 run_script 经 WB_DATA_DIR 传入；
+    # 单独命令行运行时回退到仓库内的 workbench-data/
+    base = (Path(os.environ["WB_DATA_DIR"]) if os.environ.get("WB_DATA_DIR")
+            else Path(__file__).resolve().parents[1] / "workbench-data")
+    return base / "kb_queries.jsonl"
 
 
 def log_query(query: str, category: str | None, top: int, hits: int) -> None:
@@ -293,30 +296,6 @@ def stats(last: int = 500) -> int:
     return 0
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("query", nargs="?", default="", help="检索词；--stats 时忽略")
-    parser.add_argument("--category", choices=sorted(CATEGORY_FILES))
-    parser.add_argument("--top", type=int, default=10)
-    parser.add_argument("--context", type=int, default=1)
-    parser.add_argument("--stats", action="store_true",
-                        help="查看检索命中率统计与零命中查询清单（N-09③）")
-    args = parser.parse_args()
-    if args.stats or not args.query:
-        return stats()
-    hits = search(args.query, args.category, max(0, args.context))[: max(1, args.top)]
-    log_query(args.query, args.category, args.top, hits)
-    if not hits:
-        print("No matches")
-        return 1
-    for hit in hits:
-        print(f"{hit.path.name}:{hit.line_no} score={hit.score:.1f}")
-        for line in hit.context:
-            print(f"  {line}")
-        print()
-    return 0
-
-
 def cmd_resources(args) -> int:
     hits = search_resources(args.query, args.category, args.kind, args.comp_dir,
                             max(0, args.context))[: max(1, args.top)]
@@ -337,7 +316,9 @@ def main() -> int:
     # 向后兼容：argv[1] 不是已知子命令时，走原 positional query 模式
     known_commands = {"search", "resources", "stats"}
     if len(sys.argv) > 1 and sys.argv[1] == "stats":
-        return stats()
+        parser = argparse.ArgumentParser(description="知识库检索统计")
+        parser.add_argument("--last", type=int, default=500, help="统计最近 N 条检索记录")
+        return stats(parser.parse_args().last)
     if len(sys.argv) <= 1 or sys.argv[1] not in known_commands:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("query")

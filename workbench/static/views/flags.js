@@ -1,7 +1,7 @@
 /* ---------------- ③ Flag 审核（状态流水线） ---------------- */
 import { S } from "../state.js";
 import { $, $$, esc, toast, copyText, openModal, closeModal } from "../ui.js";
-import { api, post, authHeaders } from "../api.js";
+import { api, post, authHeaders, apiFetch } from "../api.js";
 import { chOf } from "./detail.js";
 import { TaskUI } from "./tasks.js";
 import { doAction, loadCompetition, setTab } from "../app.js";
@@ -151,7 +151,7 @@ export function renderFlags() {
 }
 
 export async function saveAutosubmit() {
-  const r = await fetch("/api/autosubmit", { method: "POST",
+  const r = await apiFetch("/api/autosubmit", { method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ dir: S.dir, enabled: $("#autoSub").checked,
                            max_live: parseInt($("#maxLive").value, 10) || 3 }) })
@@ -163,7 +163,7 @@ export async function saveAutosubmit() {
 export async function startHunter() {
   $("#hunterBtn").disabled = true;
   $("#hunterState").textContent = "猎手派发中…";
-  const r = await fetch("/api/hunter/start", { method: "POST",
+  const r = await apiFetch("/api/hunter/start", { method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ dir: S.dir }) }).then((x) => x.json()).catch((e) => ({ ok: false, error: String(e) }));
   $("#hunterBtn").disabled = false;

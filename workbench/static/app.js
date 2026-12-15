@@ -1,11 +1,11 @@
 /* CTF Workbench 前端（原生 JS，无构建步骤）
  * 数据源：/api/*（由 workbench/server.py 提供），写操作全部经既有脚本执行。
- * G6：主题切换 / 面包屑 / 最近题目 / 焦点圈闭 / 3 新视图接线。 */
+ * 所有 /api 请求经 api.js 的 api()/post()/apiFetch()：共享模式下自动登录与续期。 */
 "use strict";
 
 import { S } from "./state.js";
-import { api, authHeaders, noteBootOk, post } from "./api.js";
-import { $, $$, esc, toast, busy, openModal, closeModal, skeletonGrid, copyText } from "./ui.js";
+import { api, apiFetch, authHeaders, isAdmin, post } from "./api.js";
+import { $, $$, esc, toast, busy, openModal, closeModal, copyText } from "./ui.js";
 import { mdRender } from "./md.js";
 import { startEventStream, stopEventStream } from "./sse.js";
 import { renderBoard } from "./views/board.js";
@@ -25,51 +25,85 @@ import { renderConnections } from "./views/connections.js";
 import { renderResources } from "./views/resources.js";
 import { renderEnv } from "./views/env.js";
 
-/* ---------------- 顶部与标签页 ---------------- */
-// R63 修复：R43 的「新建比赛」模态框在合并对方前端重写时丢失（只剩调用没有定义）——从 f3f5fbd 找回并模块化
-function openNewCompModal() {
+/* ---------------- 新建比赛 / 文件夹导入 ---------------- */
+// 两个子页签：空白比赛（Web 表单）与从文件夹导入（比赛/<比赛>/<分类>/<题目>/ 目录树）
+export function openNewCompModal() {
   openModal(`
     <h3>＋ 新建比赛</h3>
-    <p class="muted" style="margin:4px 0 10px">将在 比赛/ 下创建目录并初始化（cases/artifacts/env 骨架）。</p>
-    <div class="row" style="margin:0 0 8px"><label style="width:72px" class="muted">比赛名称</label>
-      <input id="ncName" style="flex:1" placeholder="例：2608 ISG"></div>
-    <div class="row" style="margin:0 0 8px"><label style="width:72px" class="muted">目录名</label>
-      <input id="ncDir" class="mono" style="flex:1" placeholder="留空自动生成（字母数字-）"></div>
-    <div class="row" style="margin:0 0 10px"><label style="width:72px" class="muted">范围说明</label>
-      <input id="ncScope" style="flex:1" placeholder="授权范围（可选）"></div>
-    <div class="row" style="justify-content:flex-end">
-      <button id="ncCancel">取消</button>
-      <button id="ncCreate" class="primary">创建</button>
+    <div class="subtabs" id="ncTabs" style="margin:6px 0 12px">
+      <button data-nc="blank" class="on">空白比赛</button>
+      <button data-nc="folder">📁 从文件夹导入</button>
     </div>
-    <div style="border-top:1px dashed var(--border);margin:14px 0 10px;padding-top:12px">
-      <b style="font-size:12px">📁 从文件夹导入</b>
-      <p class="muted" style="margin:4px 0 8px;font-size:11.5px">
-        在 <code>比赛/</code> 下建好目录树后，填一级目录名一键导入：<br>
-        一级文件夹 = 比赛 · 二级 = 分类（crypto/pwn/web/…）· 三级 = 题目</p>
-      <div class="row" style="margin:0">
-        <input id="ncScanName" class="mono" style="flex:1" placeholder="一级目录名（例：261115新比赛）">
+    <div id="ncBlank">
+      <p class="muted" style="margin:4px 0 10px">在 比赛/ 下创建目录并初始化（cases / artifacts / env 骨架）。目录名默认取比赛名，可含中文与空格。</p>
+      <div class="row" style="margin:0 0 8px"><label style="width:72px" class="muted">比赛名称</label>
+        <input id="ncName" style="flex:1" placeholder="例：261115 新比赛"></div>
+      <div class="row" style="margin:0 0 8px"><label style="width:72px" class="muted">目录名</label>
+        <input id="ncDir" class="mono" style="flex:1" placeholder="留空 = 比赛名称"></div>
+      <div class="row" style="margin:0 0 10px"><label style="width:72px" class="muted">范围说明</label>
+        <input id="ncScope" style="flex:1" placeholder="授权范围（可选）"></div>
+      <div class="row" style="justify-content:flex-end">
+        <button id="ncCancel">取消</button>
+        <button id="ncCreate" class="primary">创建</button>
+      </div>
+    </div>
+    <div id="ncFolder" class="hidden">
+      <p class="muted" style="margin:4px 0 8px">在文件管理器里按下述结构建好目录、把题目附件放进题目文件夹，再填一级目录名一键导入：</p>
+      <pre class="nc-tree">比赛/
+└─ 261115新比赛/        ← 一级 = 比赛
+   ├─ crypto/           ← 二级 = 分类
+   │  └─ RSA分析题/     ← 三级 = 题目（附件放这里）
+   └─ web/
+      └─ SQL注入题/</pre>
+      <div class="row" style="margin:10px 0 0">
+        <input id="ncScanName" style="flex:1" placeholder="一级目录名（例：261115新比赛）" list="ncDirList">
+        <datalist id="ncDirList"></datalist>
         <button id="ncScan" class="primary">扫描导入</button>
       </div>
+      <p class="muted" style="margin:8px 0 0;font-size:11.5px">
+        分类目录中英文都认：crypto / 密码、reverse / 逆向、misc / 杂项、forensics / 取证、pwn、web、ai。
+        题目名可以是中文；目录里的 README.md / 题面.md 会作为题面；重复导入只导新题，原文件保持原位。</p>
       <div id="ncScanResult" class="muted" style="margin:6px 0 0;font-size:11.5px"></div>
     </div>`);
+  const showPane = (which) => {
+    ["blank", "folder"].forEach((k) => $("#nc" + (k === "blank" ? "Blank" : "Folder"))?.classList.toggle("hidden", k !== which));
+    document.querySelectorAll("#ncTabs [data-nc]").forEach((b) => b.classList.toggle("on", b.dataset.nc === which));
+  };
+  document.querySelectorAll("#ncTabs [data-nc]").forEach((b) => b.onclick = () => showPane(b.dataset.nc));
   $("#ncCancel").onclick = closeModal;
+  // 未初始化的目录名直接列出来，省得手敲
+  const unconf = (S.competitions || []).filter((c) => !c.configured).map((c) => c.dir);
+  const dl = $("#ncDirList");
+  if (dl) dl.innerHTML = unconf.map((d) => `<option value="${esc(d)}">`).join("");
+  if (unconf.length === 1) $("#ncScanName").value = unconf[0];
   $("#ncScan").onclick = async () => {
     const name = $("#ncScanName").value.trim();
     if (!name) { toast("请填一级目录名", true); return; }
-    $("#ncScanResult").textContent = "扫描中…";
-    const r = await fetch("/api/competition/scan-folder", {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ name }),
-    }).then((x) => x.json()).catch((e) => ({ ok: false, error: String(e) }));
+    const btn = $("#ncScan");
+    btn.disabled = true;
+    $("#ncScanResult").textContent = "扫描导入中…（附件会逐个登记，题目多时稍等）";
+    let r;
+    try {
+      r = await apiFetch("/api/competition/scan-folder", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ name }),
+      }).then((x) => x.json());
+    } catch (e) { r = { ok: false, error: String(e) }; }
+    btn.disabled = false;
     if (r.ok) {
+      localStorage.setItem("wb.dir", r.dir || name);
       $("#ncScanResult").innerHTML =
-        `✓ 新注册 ${r.registered} 题${r.skipped ? ` · 跳过 ${r.skipped}（已存在）` : ""}` +
-        (r.errors?.length ? `<br>⚠ ${r.errors.length} 个错误：${esc(r.errors[0])}` : "");
+        `✓ 导入完成：注册 <b>${Number(r.registered) || 0}</b> 题 · 附件 ${Number(r.artifacts) || 0} 个` +
+        (r.skipped ? ` · 已存在跳过 ${r.skipped}` : "") +
+        (r.errors?.length ? `<br>⚠ ${r.errors.length} 项出错：${esc(r.errors[0])}` : "");
       toast(`「${name}」导入完成：注册 ${r.registered} 题 ✓`);
       setTimeout(() => { closeModal(); location.reload(); }, 1200);
+    } else if (r.code === "E_AUTH_REQUIRED" && isAdmin() === false) {
+      $("#ncScanResult").textContent = "✗ 当前是队员浏览模式（只读）——导入比赛需要管理员，请在服务器本机打开或输入访问令牌";
     } else {
-      $("#ncScanResult").textContent = "✗ " + (r.error || "失败");
+      $("#ncScanResult").innerHTML = `✗ ${esc(r.error || "失败")}` +
+        (r.hint ? `<br><span class="muted">${esc(r.hint)}</span>` : "");
     }
   };
   $("#ncCreate").onclick = async () => {
@@ -80,10 +114,65 @@ function openNewCompModal() {
     if (r.ok) {
       toast(`比赛「${name}」已创建 ✓`);
       closeModal();
-      localStorage.setItem("wb.dir", (r.stdout || "").trim().split(/[/]/).pop() || "");
+      localStorage.setItem("wb.dir", r.dir || $("#ncDir").value.trim());
       location.reload();
     } else toast(r.error || "创建失败", true);
   };
+}
+
+/* 文件夹导入横幅：比赛/ 下有「分类/题目」目录树尚未导入时，页面顶部给一键入口
+ * （用户在文件管理器里建好目录后刷新页面即可看到，不必再去新建弹窗里手输目录名） */
+export function renderImportBanner(items) {
+  const el = document.getElementById("importBanner");
+  if (!el) return;
+  const sig = items.map((x) => `${x.dir}:${x.count}`).join("|");
+  if (!items.length || sessionStorage.getItem("wb.importDismissed") === sig) { el.hidden = true; return; }
+  const cats = (c) => Object.entries(c || {}).map(([k, n]) => `${esc(k)} ${n}`).join(" · ");
+  el.innerHTML = `
+    <span class="ib-icon" aria-hidden="true">📁</span>
+    <div class="ib-body">
+      <b>发现按文件夹组织、还没导入的题目</b>
+      ${items.map((x) => `<div class="ib-item">
+        <span>${esc(x.name || x.dir)}<span class="muted">（${x.initialized ? "已有比赛的新增题目" : "未初始化"}）· ${cats(x.categories)} 共 ${x.count} 题</span></span>
+        <button class="small primary" data-import="${esc(x.dir)}">${x.initialized ? "导入新增题目" : "导入为比赛"}</button></div>`).join("")}
+      <div class="muted ib-hint">结构：比赛/&lt;比赛&gt;/&lt;分类&gt;/&lt;题目&gt;/ —— 导入后题目出现在总览，原文件保持原位</div>
+    </div>
+    <button class="ib-close" aria-label="暂不提示" title="暂不提示">×</button>`;
+  el.hidden = false;
+  el.querySelector(".ib-close").onclick = () => {
+    sessionStorage.setItem("wb.importDismissed", sig);
+    el.hidden = true;
+  };
+  el.querySelectorAll("[data-import]").forEach((b) => b.onclick = async () => {
+    b.disabled = true; b.textContent = "导入中…";
+    let r;
+    try {
+      r = await apiFetch("/api/competition/scan-folder", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ name: b.dataset.import }),
+      }).then((x) => x.json());
+    } catch (e) { r = { ok: false, error: String(e) }; }
+    if (r.ok) {
+      toast(`导入完成：注册 ${r.registered} 题${r.artifacts ? ` · 附件 ${r.artifacts} 个` : ""} ✓`);
+      location.reload();
+    } else {
+      toast(`导入失败：${r.error || "未知错误"}`, true);
+      b.disabled = false; b.textContent = "导入为比赛";
+    }
+  });
+}
+
+// 复用：把已有目录纳入比赛（未初始化目录的「初始化」按钮）
+export async function adoptCompetition(dir, name) {
+  const r = await post("competition.init", { name: name || dir, dir_name: dir, adopt: true });
+  if (r.ok) {
+    const n = (r.sync_stdout || "").split("registered orphan case:").length - 1;
+    toast(`「${name || dir}」已初始化${n > 0 ? `，纳入 ${n} 个已有 case` : ""} ✓`);
+    await loadCompetition();
+    renderCurrent();
+  } else toast(r.error || "初始化失败", true);
+  return r;
 }
 
 export function setTab(name) {
@@ -176,44 +265,6 @@ async function showAboutModal() {
   }
 }
 
-/* ---------------- 面包屑与最近题目 ---------------- */
-function renderBreadcrumb() {
-  const el = $("#detailBreadcrumb");
-  if (!el) return;
-  const tab = localStorage.getItem("wb.tab") || "board";
-  if (tab !== "detail") { el.innerHTML = ""; return; }
-  const parts = [S.comp?.name || "比赛"];
-  if (S.slug) {
-    const ch = S.comp?.challenges.find((c) => c.slug === S.slug);
-    parts.push(ch?.name || S.slug);
-  }
-  el.innerHTML = parts.map((p, i) =>
-    `<span class="crumb ${i === parts.length - 1 ? "last" : ""}">${esc(p)}</span>` +
-    (i < parts.length - 1 ? `<span class="sep" aria-hidden="true">›</span>` : "")
-  ).join("");
-}
-function pushRecent(slug, name) {
-  if (!slug) return;
-  const list = JSON.parse(localStorage.getItem("wb.recent") || "[]")
-    .filter((x) => x.slug !== slug);
-  list.unshift({ slug, name, t: Date.now() });
-  localStorage.setItem("wb.recent", JSON.stringify(list.slice(0, 5)));
-}
-function renderRecentChips() {
-  const el = $("#recentChips");
-  if (!el) return;
-  const list = JSON.parse(localStorage.getItem("wb.recent") || "[]");
-  if (!list.length || !S.comp) { el.innerHTML = ""; return; }
-  el.innerHTML = list.map((x) =>
-    `<button class="chip" data-slug="${esc(x.slug)}" title="${esc(x.name)}">${esc(x.name)}</button>`
-  ).join("");
-  $$("#recentChips .chip").forEach((b) => b.onclick = async () => {
-    await loadCase(b.dataset.slug);
-    pushRecent(b.dataset.slug, S.comp?.challenges.find((c) => c.slug === b.dataset.slug)?.name || b.dataset.slug);
-    setTab("detail");
-  });
-}
-
 /* ---------------- 主题切换 ---------------- */
 function initTheme() {
   const btn = $("#themeBtn");
@@ -275,8 +326,10 @@ function initTheme() {
 initTheme();
 
 async function boot() {
+  // theme-init.js 的启动看门狗据此判定「模块已跑起来」——必须排在第一个 await 之前
+  document.documentElement.dataset.wbBooted = "1";
+  try { sessionStorage.removeItem("wb.bootRetryAt"); } catch { /* 隐私模式下不可用 */ }
   const catalog = await api("/api/competitions");
-  noteBootOk();   // R196：开机首请求成功 → 退出队员浏览模式
   const competitions = catalog.competitions || [];
   S.competitions = competitions;
   const sel = $("#compSelect");
@@ -300,6 +353,7 @@ async function boot() {
 
   const saved = localStorage.getItem("wb.dir");
   const savedExists = saved && competitions.some((c) => c.dir === saved);
+  if (saved && !savedExists) localStorage.removeItem("wb.dir");   // 记住的比赛已删除/改名：清掉陈值
   const apiDefault = catalog.default && competitions.some((c) => c.dir === catalog.default)
     ? catalog.default : "";
   const configuredDefault = competitions.find((c) => c.configured)?.dir || "";
@@ -323,8 +377,13 @@ async function boot() {
   const refreshShareUi = async () => {
     let info = null;
     try { info = await api("/api/agent-gw/join-info"); } catch { info = null; }
+    const denied = !info || info._guestDenied;   // 非管理员：拿不到入网码，但共享状态仍可展示
+    if (denied) {
+      // 共享状态不是秘密（零认证的 hello 也拿得到）；队员浏览器只显示「共享中 / 仅本机」
+      try { info = Object.assign({}, info, await api("/api/agent-gw/hello")); } catch { /* 保留原值 */ }
+    }
     if (chip) {
-      if (!info) chip.style.display = "none";   // 非管理员会话（其他 AI）不展示
+      if (!info) chip.style.display = "none";
       else {
         chip.style.display = "";
         chip.textContent = info.exposed ? "共享中" : "仅本机";
@@ -356,6 +415,9 @@ async function boot() {
   }
   refreshShareUi();
   window.addEventListener("wb-share-changed", refreshShareUi);
+  // 文件夹导入提示（比赛/ 下尚未导入的「分类/题目」目录树）
+  api("/api/competition/importable").then((d) => renderImportBanner(d.importable || []))
+    .catch(() => {});
 
   $$("#tabs button").forEach((b) => b.onclick = () => setTab(b.dataset.tab));
   // R157：折叠状态与可用性标签同步（图标方向由 CSS 控制，不再改写文本节点）
@@ -425,7 +487,6 @@ export async function loadCompetition() {
   // R23 audit: trusted（客户端时钟，非平台数据）
   $("#syncInfo").innerHTML = `<span class="live-dot"></span>已同步 ${S.syncAt.toLocaleTimeString()}`;
   updateCatSubnav();
-  renderRecentChips();
 }
 
 export async function loadCase(slug, quiet = false) {
@@ -439,8 +500,6 @@ export async function loadCase(slug, quiet = false) {
     S.caseData = null;
     if (!quiet) toast("case.json 不存在（尚未初始化该 case）", true);
   }
-  pushRecent(slug, ch.name || slug);
-  renderRecentChips();
 }
 
 export async function refreshCase() {

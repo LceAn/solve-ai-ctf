@@ -227,3 +227,44 @@ button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow
   .challenge-identity { gap: 8px; flex-wrap: wrap; }
   .challenge-identity > div { flex-basis: 100%; }
 }
+
+/* ---------- 文件夹导入横幅（比赛/ 下有未导入的「分类/题目」目录树） ---------- */
+.import-banner {
+  display: flex; align-items: flex-start; gap: 12px; margin: 0 0 18px; padding: 12px 14px;
+  background: var(--accent-bg-soft); border: 1px solid var(--accent-ring);
+  border-left: 3px solid var(--accent); border-radius: 10px; font-size: 12.5px;
+}
+.import-banner[hidden] { display: none; }
+.import-banner .ib-icon { font-size: 20px; line-height: 1.3; }
+.import-banner .ib-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.import-banner .ib-item { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.import-banner .ib-item .muted { margin-left: 4px; }
+.import-banner .ib-hint { font-size: 11.5px; }
+.import-banner .ib-close {
+  border: 0; background: transparent; color: var(--muted); font-size: 18px; line-height: 1;
+  cursor: pointer; padding: 2px 6px; border-radius: 6px;
+}
+.import-banner .ib-close:hover { color: var(--fg); background: var(--overlay-strong); }
+.nc-tree {
+  margin: 0; padding: 10px 14px; font-size: 12px; line-height: 1.65; color: var(--code-fg);
+  background: var(--inset-bg); border: 1px solid var(--border); border-radius: var(--r-sm);
+  overflow-x: auto; white-space: pre;
+}
+
+/* ---------- AI 看板 · 接入页 ---------- */
+.gw-step { display: flex; gap: 12px; align-items: flex-start; margin: 0 0 12px; }
+.gw-step > .n {
+  flex: none; width: 24px; height: 24px; border-radius: 50%; margin-top: 1px;
+  display: grid; place-items: center; font-size: 12px; font-weight: 700;
+  background: var(--accent-bg); color: var(--accent);
+}
+.gw-step > div { flex: 1; min-width: 0; }
+.gw-step .t { font-size: 12.5px; font-weight: 600; margin-bottom: 2px; }
+.gw-step .d { font-size: 12px; color: var(--muted); }
+.gw-big-code {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px; margin-top: 6px;
+  background: var(--inset-bg); border: 1px solid var(--border); border-radius: var(--r-sm);
+}
+.gw-big-code code { flex: 1; font-size: 14px; font-weight: 700; letter-spacing: .02em; user-select: all; overflow-wrap: anywhere; }
+.gw-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.gw-steps .panel { margin-bottom: 0; }

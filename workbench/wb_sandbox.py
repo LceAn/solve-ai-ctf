@@ -206,41 +206,35 @@ def sandbox_config() -> dict:
             **read_json(_core.ROOT / "workbench-data" / "sandbox.json", {})}
 
 
+_SANDBOX_STATUS_CACHE: dict = {"at": 0.0, "data": None}
+
+
 def sandbox_status() -> dict:
+    """沙箱/环境概况。docker_ok 以**引擎**真实状态为准（不是「docker 命令找得到」）。
+
+    镜像存在性用一次 `docker images` 的快照判断（env_builder 缓存），不再对 8 个镜像
+    逐个 inspect——Docker 没响应时旧实现一个请求能挂到 105 秒。结果缓存 10s。
+    """
     cfg = sandbox_config()
-    prefix = envb.docker_prefix()
-    docker_ok, docker_ver = prefix is not None, ""
-    if docker_ok:
-        try:
-            proc = subprocess.run([*prefix, "version", "--format", "{{.Server.Version}}"],
-                                  capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=20)
-            docker_ver = (proc.stdout or "").strip()
-        except Exception as exc:  # noqa: BLE001
-            docker_ver = repr(exc)[:80]
-    image_ok = False
-    if docker_ok:
-        try:
-            proc = subprocess.run(["docker", "image", "inspect", cfg["image"], "-f", "{{.Id}}"],
-                                  capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=15)
-            image_ok = proc.returncode == 0
-        except Exception:  # noqa: BLE001
-            pass
-    image_states = {}
-    if docker_ok:
-        for cat, img in (cfg.get("images") or {}).items():
-            try:
-                proc = subprocess.run(["docker", "image", "inspect", img, "-f", "{{.Id}}"],
-                                      capture_output=True, text=True, encoding="utf-8",
-                                      errors="replace", timeout=10)
-                image_states[cat] = {"image": img, "ok": proc.returncode == 0}
-            except Exception:  # noqa: BLE001
-                image_states[cat] = {"image": img, "ok": False}
-    return {**cfg, "docker_ok": docker_ok, "docker_ver": docker_ver, "image_ok": image_ok,
-            "image_states": image_states,
+    now = time.time()
+    hit = _SANDBOX_STATUS_CACHE["data"]
+    if hit and now - _SANDBOX_STATUS_CACHE["at"] < 10.0:
+        data = dict(hit)
+        data.update({k: v for k, v in cfg.items() if k in data})
+        return data
+    eng = envb.docker_engine_state()
+    images = envb.docker_images_set(max_age=30.0) if eng["ok"] else frozenset()
+    image_states = {cat: {"image": img, "ok": img in images}
+                    for cat, img in (cfg.get("images") or {}).items()}
+    data = {**cfg,
+            "docker_ok": bool(eng["ok"]), "docker_ver": eng.get("ver", ""),
+            "docker_state": eng.get("state", "down"),
+            "docker_detail": eng.get("detail", ""), "docker_hint": eng.get("hint", ""),
+            "image_ok": cfg["image"] in images, "image_states": image_states,
             "upstream_configured": bool(upstream_base() and upstream_key()),
             "gateway_tokens": len(TASKS._gateway_tokens),
             "gateway_bytes": sum(v.get("bytes", 0) for v in TASKS._gateway_tokens.values())}
+    _SANDBOX_STATUS_CACHE.update(at=now, data=data)
+    return dict(data)
 
 

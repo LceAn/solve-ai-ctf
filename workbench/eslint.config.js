@@ -14,6 +14,7 @@ export default [
       sourceType: "module",
       globals: {
         window: "readonly", document: "readonly", localStorage: "readonly",
+        sessionStorage: "readonly",
         fetch: "readonly", URL: "readonly", Blob: "readonly",
         EventSource: "readonly", CustomEvent: "readonly",
         console: "readonly", setTimeout: "readonly", setInterval: "readonly",

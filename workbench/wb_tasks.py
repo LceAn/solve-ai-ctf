@@ -232,10 +232,16 @@ class TaskManager:
         return self.get(tid)
 
     def enforce_timeouts(self, timeout_min: int) -> None:
-        """看门狗：沙箱任务超时强制 docker stop。"""
+        """看门狗：沙箱任务超时强制 docker stop。
+
+        docker stop（最长 40s）与 compose down 一律在锁外执行——此前 stop 是在持全局锁时
+        同步调用的，Docker 一慢，并发的 /api/tasks、/api/task/start、/api/board 与 /gw/*
+        网关请求全被卡住。
+        """
+        stop: list[str] = []
+        teardown: list[dict] = []
         with self._lock:
             tasks = self._load()
-            teardown: list[dict] = []
             for tid, t in tasks.items():
                 if t.get("status") != "running" or not t.get("container"):
                     continue
@@ -245,14 +251,17 @@ class TaskManager:
                 except (ValueError, TypeError):
                     continue
                 if time.time() - ts > timeout_min * 60:
-                    docker_stop_container(t["container"])
                     t["status"] = "failed"
                     t["error"] = f"sandbox timeout after {timeout_min} min"
                     t["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    stop.append(t["container"])
                     if t.get("compose"):
                         teardown.append(t["compose"])
-            self._save(tasks)
-        for meta in teardown:  # 锁外执行：compose down 是慢速 docker 调用
+            if stop:
+                self._save(tasks)
+        for name in stop:  # 锁外执行：docker 调用可能很慢
+            threading.Thread(target=docker_stop_container, args=(name,), daemon=True).start()
+        for meta in teardown:
             threading.Thread(target=_compose_down, kwargs=meta, daemon=True).start()
 
     def get(self, tid: str) -> dict:

@@ -1,8 +1,8 @@
 /* Competition overview: summary, composable filters and keyboard-accessible cards. */
 import { S } from "../state.js";
-import { $, esc } from "../ui.js";
-import { api } from "../api.js";
-import { loadCase, setTab } from "../app.js";
+import { $, esc, toast } from "../ui.js";
+import { api, apiFetch, authHeaders } from "../api.js";
+import { adoptCompetition, loadCase, openNewCompModal, setTab } from "../app.js";
 import { categoryOf, categoriesOf, challengeStatus, isDone, boardSummary, filterChallenges } from "./board-model.js";
 
 export const CAT_COLORS = { crypto: "#8b79c9", pwn: "#d86e7b", web: "#c48740", reverse: "#b79c48",
@@ -130,24 +130,73 @@ function renderCards() {
             ${c.case?.participants ? `<span>${c.case.participants} 人</span>` : ""}<span class="card-arrow" aria-hidden="true">↗</span></span>
         </button>`;
       }).join("");
-  }).join("") || `<div class="empty board-empty"><div class="empty-symbol" aria-hidden="true">${chs.length ? "⌕" : "+"}</div>
-    <strong>${chs.length ? "没有匹配的题目" : "比赛工作区已就绪"}</strong>
-    <div class="muted">${chs.length ? "调整关键词、题型或状态，继续寻找下一道题。" : "前往比赛管理，注册或导入第一道题目。"}</div>
-    <button type="button" class="small" ${chs.length ? "data-board-empty-clear" : "data-board-register"}>${chs.length ? "重置筛选" : "去比赛管理"}</button></div>`;
+  }).join("") || emptyStateHtml(chs.length);
   if (!grid.dataset.bound) {
     grid.dataset.bound = "1";
     grid.addEventListener("click", async (e) => {
       if (e.target.closest("[data-board-empty-clear]")) { clearFilters(); return; }
       if (e.target.closest("[data-board-register]")) { setTab("ops"); return; }
+      if (e.target.closest("[data-board-open-new]")) { openNewCompModal(); return; }
+      const adopt = e.target.closest("[data-board-adopt]");
+      if (adopt) { adopt.disabled = true; adoptCompetition(S.dir, S.comp?.name || S.dir); return; }
+      const imp = e.target.closest("[data-board-folder-import]");
+      if (imp) {
+        imp.disabled = true; imp.textContent = "导入中…";
+        let r;
+        try {
+          r = await apiFetch("/api/competition/scan-folder", {
+            method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ name: S.dir }),
+          }).then((x) => x.json());
+        } catch (err) { r = { ok: false, error: String(err) }; }
+        if (r.ok) { toast(`导入完成：注册 ${r.registered} 题 ✓`); location.reload(); }
+        else { toast(`导入失败：${r.error || "未知错误"}`, true); imp.disabled = false; }
+        return;
+      }
       const card = e.target.closest(".ch-card");
       if (card) { await loadCase(card.dataset.slug); setTab("detail"); }
     }); // Native buttons handle Enter and Space without duplicate key handlers.
   }
 }
 
+/* 空态：未初始化的目录给出三种开局方式，而不是一句「已就绪」把人晾在那里 */
+function emptyStateHtml(hasChallenges) {
+  if (hasChallenges) {
+    return `<div class="empty board-empty"><div class="empty-symbol" aria-hidden="true">⌕</div>
+      <strong>没有匹配的题目</strong>
+      <div class="muted">调整关键词、题型或状态，继续寻找下一道题。</div>
+      <button type="button" class="small" data-board-empty-clear>重置筛选</button></div>`;
+  }
+  if (!S.comp?.configured) {
+    const dir = S.dir || "";
+    const setup = S.comp?.setup || {};
+    const n = setup.pending_import || 0;
+    const orphans = setup.orphan_cases || 0;
+    return `<div class="empty board-empty"><div class="empty-symbol" aria-hidden="true">🗂️</div>
+      <strong>这场比赛还没有初始化</strong>
+      <div class="muted">比赛/${esc(dir)}/ 下还没有 competition.json。选一种开局方式：</div>
+      <div class="row" style="justify-content:center;flex-wrap:wrap;gap:8px">
+        ${n ? `<button type="button" class="primary" data-board-folder-import>📁 导入文件夹里的 ${n} 道题</button>` : ""}
+        <button type="button" data-board-open-new>📁 新建 / 导入…</button>
+        ${orphans ? `<button type="button" data-board-adopt>纳入已有的 ${orphans} 个 case</button>` : ""}
+        <button type="button" data-board-adopt>初始化为空比赛</button>
+      </div>
+      <div class="muted" style="margin-top:8px">目录结构：比赛/${esc(dir)}/&lt;分类&gt;/&lt;题目&gt;/
+        （分类如 crypto / web / reverse / misc…）；或把附件放进 比赛/${esc(dir)}/inbox/ 后到「比赛管理」导入</div>
+    </div>`;
+  }
+  return `<div class="empty board-empty"><div class="empty-symbol" aria-hidden="true">+</div>
+    <strong>比赛工作区已就绪</strong>
+    <div class="muted">还没有题目。新建 比赛/${esc(S.dir || "")}/&lt;分类&gt;/&lt;题目&gt;/ 目录后刷新即可一键导入，
+      或到比赛管理注册 / 从平台抓题。</div>
+    <div class="row" style="justify-content:center;gap:8px">
+      <button type="button" class="small primary" data-board-open-new>📁 新建 / 导入…</button>
+      <button type="button" class="small" data-board-register>去比赛管理</button></div></div>`;
+}
+
 export async function renderBoard() {
   try {
-    const er = await api(`/api/env/container?dir=${encodeURIComponent(S.dir)}`);
+    const er = await api(`/api/env/container?dir=${encodeURIComponent(S.dir || "")}`);
     window.__envRunning = new Set(Object.entries(er.envs || {}).filter(([, v]) => v.running).map(([s]) => s));
   } catch { window.__envRunning = new Set(); }
   const el = $("#boardStats");

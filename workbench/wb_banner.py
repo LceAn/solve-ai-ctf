@@ -39,17 +39,13 @@ def _enable_vt() -> bool:
 
 
 def _version() -> str:
-    """从 CHANGELOG 取最新版本号；有 Unreleased 段则标 +dev。"""
+    """从 CHANGELOG 取最新版本号；Unreleased 段里还有未发版的内容则标 +dev。"""
     try:
-        text = (Path(__file__).resolve().parent.parent / "CHANGELOG.md").read_text(
-            encoding="utf-8", errors="replace")
-        for line in text.splitlines():
-            if line.startswith("## [v"):
-                ver = line.split("[", 1)[1].split("]", 1)[0]
-                return ver + ("+dev" if "## [Unreleased]" in text[:400] else "")
+        import wb_core
+        ver, pending = wb_core.changelog_version()
     except Exception:  # noqa: BLE001
-        pass
-    return ""
+        return ""
+    return ver + ("+dev" if pending else "")
 
 
 def print_banner(*, url: str, root: Path, comps: list[dict], default: str = "",
@@ -83,11 +79,18 @@ def print_banner(*, url: str, root: Path, comps: list[dict], default: str = "",
         row("共享" if i == 0 else "", c(CYAN, lan))
     row("数据", c(WHITE, str(root)))
     if comps:
-        current = default or str(comps[0].get("dir") or "")
+        # 与 /api/competitions 的 default 同一套规则（此前这里直接取排序第一个目录，
+        # 可能是个没初始化的空目录，与页面实际打开的比赛对不上）
+        try:
+            import wb_core as _core
+            current = _core.select_default_competition(comps, default)
+        except Exception:  # noqa: BLE001
+            current = default or str(comps[0].get("dir") or "")
         entry = next((x for x in comps if x.get("dir") == current), None)
-        detail = f"{len(comps)} 场 · 默认 {current}"
+        detail = f"{len(comps)} 场 · 默认 {current}" if current else f"{len(comps)} 场 · 均未初始化"
         if entry and entry.get("challenges"):
             detail += f"（{entry['challenges']} 题）"
+        detail += " · 浏览器会记住上次选择"
         row("比赛", c(WHITE, detail))
     else:
         row("比赛", c(YELLOW, "暂无 — 到「比赛管理」初始化"))
@@ -109,8 +112,9 @@ def print_banner(*, url: str, root: Path, comps: list[dict], default: str = "",
             if admin_token:
                 shown = admin_token if color else "见 workbench-data/lan-token.txt"
                 row("令牌", c(DIM, shown))
-            print("  " + c(DIM, "        ↑ 浏览器首次打开会要求粘贴令牌；入网码发给其他 AI 自助接入"))
-            print("  " + c(DIM, "        ↑ 若同网段连不上：允许 python 通过防火墙（端口 8787）"))
+            print("  " + c(DIM, "        ↑ 服务器本机的浏览器自动以管理员登录，无需粘贴令牌"))
+            print("  " + c(DIM, "        ↑ 其他电脑要管理（注册/吊销 AI、开关共享）才需要上面的令牌"))
+            print("  " + c(DIM, "        ↑ 入网码发给其他 AI 自助接入；同网段连不上请放行 python（端口 8787）"))
         else:
             row("共享", c(YELLOW, "已对外绑定，但未开启自助入网（到 AI 看板生成入网码）"))
 

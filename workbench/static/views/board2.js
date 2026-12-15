@@ -3,7 +3,7 @@ import { S } from "../state.js";
 import { TaskUI } from "./tasks.js";
 import { setTab } from "../app.js";
 import { $, $$, esc, fmtTime, toast, openModal, closeModal } from "../ui.js";
-import { api, authHeaders } from "../api.js";
+import { api, apiFetch, authHeaders, loginWithToken } from "../api.js";
 
 export const AGENT_PALETTE = ["#6b93d6", "#63b08c", "#b08ac0", "#c09a6b", "#7ba8b8", "#a085b8"];
 export // R54 原则05：图表色收敛到 3 系（蓝=过程 / 绿=成果 / 琥珀=里程碑），其余灰阶
@@ -105,7 +105,7 @@ export async function renderBoard2() {
         () => toast("协作快照已复制到剪贴板 ✓"),
         () => toast("复制失败（浏览器权限）", true));
       // R84：快照采样归档到事件流（协作态势可回溯）
-      fetch("/api/action", { method: "POST",
+      apiFetch("/api/action", { method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "competition.event", params: {
           dir: S.dir, kind: "collab_snapshot",
@@ -226,7 +226,7 @@ export async function renderBoard2() {
 
       gwHost.innerHTML = `<div class="panel">
         <div class="row" style="justify-content:space-between;margin-bottom:10px">
-          <h3 style="margin:0">协作态势 <span class="muted">AI1/AI2… 按入网顺序固定编号</span></h3>
+          <h3 style="margin:0">AI 名册 <span class="muted">AI1 / AI2… 按入网顺序固定编号，吊销不回收</span></h3>
           <button class="small primary" id="gwRegister">＋ 注册 Agent</button>
         </div>
         <div class="gw-stats">
@@ -237,7 +237,7 @@ export async function renderBoard2() {
         </div>
         ${ags.length ? `<table style="width:100%">
           <tr><th>#</th><th>Agent（自报标签）</th><th>状态</th><th>能力</th><th>认领</th><th>最近心跳</th><th>操作</th></tr>${rows}</table>`
-          : `<p class="muted" style="margin:0">尚无 agent。把上面「让其他 AI 接入」里的指令发给同伴，它会自动入网并拿到 AI1。</p>`}
+          : `<p class="muted" style="margin:0">还没有 AI 接入。到「🔌 接入」页签复制介入提示词发给它，它会自动入网并拿到 AI1 的编号。<button class="small" data-goto-join style="margin-left:8px">去接入页</button></p>`}
         ${handoffRows ? `<h3 style="margin:16px 0 8px">交接记录 <span class="muted">最近 ${Math.min(6, handoffs.length)} 条</span></h3>
           <table><tr><th>时间</th><th>题目</th><th>交接人</th><th>简报摘要</th></tr>${handoffRows}</table>` : ""}
         <details class="gw-help"><summary>协作协议速查</summary>
@@ -248,6 +248,8 @@ export async function renderBoard2() {
         </details>
       </div>`;
       const reg = document.getElementById("gwRegister");
+      gwHost.querySelector("[data-goto-join]")?.addEventListener("click", () =>
+        document.querySelector("#b2Subtabs [data-b2='join']")?.click());
       if (reg) reg.onclick = () => {
         openModal(`
           <h3>＋ 注册协作 Agent</h3>
@@ -264,7 +266,7 @@ export async function renderBoard2() {
           </div>`);
         document.getElementById("gwCancel").onclick = closeModal;
         document.getElementById("gwCreate").onclick = async () => {
-          const r = await fetch("/api/agent-gw/register", { method: "POST",
+          const r = await apiFetch("/api/agent-gw/register", { method: "POST",
             headers: authHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({ name: document.getElementById("gwName").value,
               label: document.getElementById("gwLabel").value,
@@ -285,7 +287,7 @@ export async function renderBoard2() {
       };
       gwHost.querySelectorAll("[data-gwrevoke]").forEach((b) => b.onclick = async () => {
         if (!confirm(`确认吊销 ${b.dataset.gwname}？其密钥立即失效，认领自动释放。`)) return;
-        const r = await fetch("/api/agent-gw/revoke", { method: "POST",
+        const r = await apiFetch("/api/agent-gw/revoke", { method: "POST",
           headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ agent_id: b.dataset.gwrevoke }) }).then((x) => x.json())
           .catch((e) => ({ error: String(e) }));
@@ -446,8 +448,8 @@ ${esc(detail.slice(0, 140))}</title></circle>`);
   });
 }
 
-/* ---------------- R168：共享接入面板 ---------------- */
-/* 人的动作只有两个：把接入指令发出去、偶尔轮换入网码。 */
+/* ---------------- 接入面板（R168 起；本版按「人要做的三步」重排） ---------------- */
+/* 人的动作只有三步：① 开共享拿到地址 → ② 把介入提示词发给 AI → ③ 到名册看它接进来。 */
 
 function copyText(text, okMsg) {
   const done = () => toast(okMsg || "已复制 ✓");
@@ -468,30 +470,40 @@ function copyText(text, okMsg) {
   } else fallback();
 }
 
+/* 完整介入提示词：服务端唯一模板（wb_gateway.invite_prompt），地址/入网码/当前比赛已填好。
+ * 走 apiFetch：会话过期自动续期——此前裸 fetch，401 时复制到剪贴板的是一段报错 JSON。 */
+let _inviteCache = { at: 0, text: "", dir: "" };
+async function loadInvite(force = false) {
+  const dir = S.dir || "";
+  if (!force && _inviteCache.text && _inviteCache.dir === dir && Date.now() - _inviteCache.at < 30000) {
+    return _inviteCache.text;
+  }
+  const res = await apiFetch(`/api/agent-gw/invite?dir=${encodeURIComponent(dir)}`);
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = text;
+    try { msg = JSON.parse(text).error || text; } catch { /* 非 JSON 原样显示 */ }
+    throw new Error(msg.slice(0, 160));
+  }
+  _inviteCache = { at: Date.now(), text, dir };
+  return text;
+}
+
+async function sharePost(path, body) {
+  return apiFetch(path, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body || {}),
+  }).then((x) => x.json()).catch((e) => ({ ok: false, error: String(e) }));
+}
+
 async function renderGwShare() {
   const host = document.getElementById("gwShare");
   if (!host) return;
   let info;
   try { info = await api("/api/agent-gw/join-info"); }
-  catch (e) {
-    // R190：401 不再静默隐藏面板——那正是"共享按钮消失"的根因。
-    // 给出明确登录引导（令牌在 workbench-data/lan-token.txt 或启动横幅）。
-    host.innerHTML = `<div class="panel gw-share"><h3>让其他 AI 接入</h3>
-      <p class="muted" style="margin:6px 0 10px">共享面板需要访问令牌（当前浏览器未登录）。
-      令牌在服务器控制台启动横幅，或 <code>workbench-data/lan-token.txt</code>。</p>
-      <div class="row">
-        <button class="small primary" id="gwLogin">🔑 输入访问令牌</button>
-        <button class="small" id="gwRetry">重试</button>
-      </div></div>`;
-    const lg = document.getElementById("gwLogin");
-    if (lg) lg.onclick = () => {
-      const t = prompt("输入访问令牌（wb_ 开头）：");
-      if (!t) return;
-      localStorage.setItem("wb.token", t.trim());
-      renderBoard2();
-    };
-    const rt = document.getElementById("gwRetry");
-    if (rt) rt.onclick = () => renderBoard2();
+  catch (e) { info = { _denied: true, error: e.message }; }
+  if (!info || info._guestDenied || info._denied) {
+    renderGwShareGuest(host, info);
     return;
   }
   const urls = info.urls || [];
@@ -500,6 +512,10 @@ async function renderGwShare() {
   const addr = (info.base_url && !/127\.0\.0\.1|localhost/.test(info.base_url))
     ? info.base_url : (lan[0] || urls[0] || "");
   const on = !!info.exposed;
+  const ordered = [...urls].sort((a, b) => (a === addr ? -1 : b === addr ? 1 : 0));
+
+  const step = (n, title, body) => `<div class="gw-step"><span class="n">${n}</span><div>
+    <div class="t">${title}</div>${body}</div></div>`;
 
   host.innerHTML = `<div class="panel gw-share${on ? " on" : ""}">
     <div class="row" style="justify-content:space-between;margin-bottom:12px">
@@ -507,66 +523,62 @@ async function renderGwShare() {
         <span class="muted">${on ? "全部网卡监听中" : "当前仅本机"}</span></h3>
       <span class="badge" style="--b-c:${on ? "#34d399" : "#94a3b8"}">${on ? "🟢 已开放" : "未开放"}</span>
     </div>
-    ${on ? `
-      <div class="gw-block">
-        <div class="gw-block-h">🌐 接入地址（全部网卡都在监听，任选能通的发给同伴）</div>
-        <div class="gw-url-grid">${urls.map((u) => `
-          <div class="gw-url ${u === addr ? "preferred" : ""}" data-gwurl="${esc(u)}">
+    ${step(1, on ? "接入地址（全部网卡都在监听，任选一个对方能连通的）" : "开启局域网共享", `
+      ${on ? `
+        <div class="gw-url-grid">${ordered.map((u) => `
+          <div class="gw-url ${u === addr ? "preferred" : ""}" data-gwurl="${esc(u)}"
+               title="点击把这个地址设为「推荐」（介入提示词里会优先写它）">
             <code>${esc(u)}</code>
             <button class="small copy-btn" data-gwcopy="${esc(u)}">复制</button>
             ${u === addr ? '<span class="badge" style="--b-c:#34d399">推荐</span>' : ""}
-          </div>`).join("")}
-        </div>
+          </div>`).join("")}</div>
         <p class="muted" style="margin:6px 0 0;font-size:11.5px">
-          局域网 / Tailscale / 虚拟网卡全列出——Tailscale 跨网段也能通（100.x 地址）</p>
+          局域网 / Tailscale / 虚拟网卡全列出——Tailscale 跨网段也能通（100.x 地址）。
+          点卡片切换推荐地址。</p>`
+      : `<div class="row" style="margin:6px 0 0">
+           <button class="small primary" id="gwShareOn">⚡ 开启局域网共享</button>
+           <span class="muted" style="font-size:11.5px">不用重启；自动生成访问令牌与入网码</span>
+         </div>
+         <p class="muted" style="margin:6px 0 0;font-size:11.5px">现在只监听 127.0.0.1，别的机器连不上。
+           共享后：同网段的人用<b>令牌</b>管理，其他 AI 只需<b>入网码</b>——两套凭证分开，吊销某个 AI 不影响其他人。</p>`}`)}
+    ${step(2, "入网码（其他 AI 凭它自助加入，不需要管理员令牌）", `
+      ${info.join_enabled
+        ? `<div class="gw-big-code"><code>${esc(info.join_token)}</code>
+             <button class="small copy-btn" data-gwcopy="${esc(info.join_token)}">复制</button>
+             <button class="small" id="gwRotateJoin" title="换一个新入网码，旧码立即作废">轮换</button></div>`
+        : `<div class="row" style="margin:6px 0 0"><span class="muted">未开启</span>
+             <button class="small primary" id="gwGenJoin">生成入网码</button></div>`}`)}
+    ${step(3, "把介入提示词发给 AI（整段复制发给它，它自己完成入网 → 领题 → 开环境 → 写过程）", `
+      <div class="row" style="margin:6px 0 0">
+        <button class="primary" id="gwCopyBrief">📋 复制完整介入提示词</button>
+        <button id="gwPreviewBrief">👁 预览</button>
+        <button id="gwCopyJoinCmd" title="只复制入网那一条 curl 命令">只复制入网命令</button>
       </div>
-      <div class="gw-block">
-        <div class="gw-block-h">🔑 入网码（其他 AI 用它自助加入，无需管理员令牌）</div>
-        ${info.join_enabled
-          ? `<div class="row" style="margin:6px 0 0">
-              <code class="gw-join">${esc(info.join_token)}</code>
-              <button class="small" data-gwcopy="${esc(info.join_token)}">复制</button>
-              <button class="small" id="gwRotateJoin">轮换</button>
-            </div>`
-          : `<div class="row" style="margin:6px 0 0">
-              <span class="muted">未开启</span>
-              <button class="small primary" id="gwGenJoin">生成入网码</button>
-            </div>`}
+      <p class="muted" style="margin:6px 0 0;font-size:11.5px">
+        提示词由服务端实时生成：接入地址、入网码、当前比赛（${esc(S.comp?.name || S.dir || "")}）都已填好。
+        内容依次是：入网 → 自检/打标签/心跳 → 领题（含同题共解）→ 题目容器环境 → 登记假设/尝试/证据/flag 候选 → 交接，附协作规则。</p>`)}
+    <div class="gw-step"><span class="n">✓</span><div>
+      <div class="t">AI 接入后会出现在名册里</div>
+      <div class="d">在「👥 名册」页签能看到它的编号（AI1/AI2…）、标签、心跳与认领的题目；密钥泄露时在那里吊销。
+        <button class="small" id="gwGotoRoster" style="margin-left:6px">查看名册</button></div>
+    </div></div>
+    <details class="gw-help"><summary>⌨ 命令速查（AI 要执行的接口清单，可直接贴给 AI）</summary>
+      <div class="row" style="margin:8px 0 6px">
+        <button class="small" id="gwCopyRef">📋 复制</button>
+        <span class="muted" style="font-size:11.5px">与上面的介入提示词是同一份内容（服务端唯一模板）</span>
       </div>
-      ${info.join_enabled ? `
-      <div class="gw-block">
-        <div class="gw-block-h">🤝 拉新 AI 入伙（整段复制发给它，它自己完成入网→领题→解题）</div>
-        <div class="row" style="margin:8px 0 0">
-          <button class="primary" id="gwCopyBrief">📋 复制完整介入提示词</button>
-          <button id="gwPreviewBrief">👁 预览</button>
-        </div>
-        <p class="muted" style="margin:6px 0 0;font-size:11.5px">
-          提示词自动填入真实地址 + 入网码 + 当前比赛，对方 AI 照着做即可</p>
-      </div>
-      <div class="gw-block">
-        <div class="gw-block-h">⚙ 管理</div>
-        <div class="row" style="margin:8px 0 0">
-          <button class="small danger" id="gwShareOff">■ 停止共享（回仅本机，令牌/入网码保留）</button>
-        </div>
-      </div>` : ""}`
-    : `<p class="muted" style="margin:0 0 6px;font-size:12px">
-        现在只监听 127.0.0.1。下方按钮可直接切换为局域网共享（无需重启进程），
-        或双击 <b>启动工作台-共享.bat</b> 以共享模式启动。</p>
-       <div class="row" style="margin:0 0 8px">
-         <button class="small primary" id="gwShareOn">⚡ 开启局域网共享</button>
-         <span class="muted" style="font-size:11.5px">自动生成访问令牌与入网码；同网段 AI 凭入网码自助加入</span>
-       </div>
-       <p class="muted" style="margin:0;font-size:11.5px">
-        共享模式会自动启用访问令牌并常驻复用，同网段的人需要令牌，其他 AI 只需入网码——
-        两套凭证分开，吊销某个 AI 不影响其他人。</p>`}
+      <pre class="out" id="gwRefOut" style="max-height:46vh;white-space:pre-wrap">展开中加载…</pre>
+    </details>
+    ${on ? `<details class="gw-help"><summary>⚙ 管理</summary>
+      <div class="row" style="margin:8px 0 0">
+        <button class="small danger" id="gwShareOff">■ 停止共享（回到仅本机；令牌/入网码/已入网 AI 的密钥都保留）</button>
+      </div></details>` : ""}
   </div>`;
 
-  const gen = () => fetch("/api/agent-gw/join-token", { method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ rotate: true }) })
-    .then((x) => x.json()).catch((e) => ({ error: String(e) }));
+  const gen = () => sharePost("/api/agent-gw/join-token", { rotate: true });
   const onGen = async () => {
     const r = await gen();
-    if (r.ok) { toast("入网码已生成 ✓"); renderBoard2(); }
+    if (r.ok) { _inviteCache.at = 0; toast("入网码已生成 ✓"); renderBoard2(); }
     else toast(r.error || "生成失败", true);
   };
   const g1 = document.getElementById("gwGenJoin");
@@ -575,38 +587,55 @@ async function renderGwShare() {
   if (rot) rot.onclick = async () => {
     if (!confirm("轮换后旧入网码立即失效（已加入的 AI 不受影响，它们用的是各自的密钥）。继续？")) return;
     const r = await gen();
-    if (r.ok) { toast("入网码已轮换，旧码作废 ✓"); renderBoard2(); }
+    if (r.ok) { _inviteCache.at = 0; toast("入网码已轮换，旧码作废 ✓"); renderBoard2(); }
     else toast(r.error || "轮换失败", true);
   };
-  const cp = document.getElementById("gwCopyBrief");
-  const fullInvite = async () => (await fetch(`/api/agent-gw/invite?dir=${encodeURIComponent(S.dir || "")}`)
-    .then((r) => r.text()).catch(() => info.brief));
-  if (cp) cp.onclick = async () => {
-    copyText(await fullInvite(), "完整介入提示词已复制，直接发给其他 AI ✓");
+  const guard = async (fn) => {
+    try { await fn(); }
+    catch (e) { toast(`拿不到介入提示词：${e.message}`, true); }
   };
+  const cp = document.getElementById("gwCopyBrief");
+  if (cp) cp.onclick = () => guard(async () => {
+    copyText(await loadInvite(), "完整介入提示词已复制，直接发给其他 AI ✓");
+  });
+  const jc = document.getElementById("gwCopyJoinCmd");
+  if (jc) jc.onclick = () => guard(async () => {
+    const text = await loadInvite();
+    const line = text.split("\n").find((l) => l.includes("agent-gw/join") && l.startsWith("curl")) || "";
+    if (!line) throw new Error("提示词里没找到入网命令");
+    copyText(line, "入网命令已复制 ✓");
+  });
   const pv = document.getElementById("gwPreviewBrief");
-  if (pv) pv.onclick = async () => {
-    openModal(`<h3>AI 介入提示词（实时生成 · 地址/入网码/当前比赛已填）</h3>
-      <pre class="out" id="inviteOut" style="max-height:56vh;white-space:pre-wrap">加载中…</pre>
+  if (pv) pv.onclick = () => guard(async () => {
+    const text = await loadInvite();
+    openModal(`<h3>AI 介入提示词 <span class="muted" style="font-weight:400;font-size:12px">服务端实时生成 · 地址 / 入网码 / 当前比赛已填</span></h3>
+      <pre class="out" id="inviteOut" style="max-height:56vh;white-space:pre-wrap"></pre>
       <div class="row" style="margin-top:10px">
         <button id="inviteCopy" class="primary">📋 复制全文</button>
         <button id="inviteClose">关闭</button>
       </div>`);
-    $("#inviteOut").textContent = await fullInvite();
-    $("#inviteCopy").onclick = () => copyText($("#inviteOut").textContent, "已复制 ✓");
+    $("#inviteOut").textContent = text;
+    $("#inviteCopy").onclick = () => copyText(text, "已复制 ✓");
     $("#inviteClose").onclick = closeModal;
+  });
+  const ref = host.querySelector("details.gw-help");
+  if (ref) ref.ontoggle = () => {
+    if (!ref.open) return;
+    const out = document.getElementById("gwRefOut");
+    guard(async () => { out.textContent = await loadInvite(); });
   };
-  // R177：多网卡切换——选中即保存（服务端校验须为本机地址；brief/左下角同步更新）
-  // R194：地址卡片点击 = 设为推荐地址（服务端校验须本机网卡）
-  document.querySelectorAll("[data-gwurl]").forEach((el) => {
+  const cr = document.getElementById("gwCopyRef");
+  if (cr) cr.onclick = () => guard(async () => copyText(await loadInvite(), "已复制 ✓"));
+  const go = document.getElementById("gwGotoRoster");
+  if (go) go.onclick = () => document.querySelector("#b2Subtabs [data-b2='roster']")?.click();
+  // R194：地址卡片点击 = 设为推荐地址（服务端校验须为本机网卡）
+  host.querySelectorAll("[data-gwurl]").forEach((el) => {
     el.onclick = async (e) => {
       if (e.target.closest("[data-gwcopy]")) return;
       const url = el.dataset.gwurl;
-      const r = await fetch("/api/share/base-url", { method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }) }).then((x) => x.json())
-        .catch((e2) => ({ ok: false, error: String(e2) }));
+      const r = await sharePost("/api/share/base-url", { url });
       if (r.ok) {
+        _inviteCache.at = 0;
         toast(`推荐地址 → ${url}`);
         window.dispatchEvent(new CustomEvent("wb-share-changed", { detail: { exposed: true } }));
         renderBoard2();
@@ -614,7 +643,7 @@ async function renderGwShare() {
     };
   });
   host.querySelectorAll("[data-gwcopy]").forEach((b) => {
-    b.onclick = () => copyText(b.dataset.gwcopy, "入网码已复制 ✓");
+    b.onclick = () => copyText(b.dataset.gwcopy, "已复制 ✓");
   });
   // R170：一键开关局域网共享（热切换，免重启进程）——切换会换监听套接字，
   // 先应答后 0.25s 执行；前端轮询 join-info 等落地（连接会瞬断重连）
@@ -622,18 +651,18 @@ async function renderGwShare() {
     const label = btn.textContent;
     btn.disabled = true; btn.textContent = "切换中…";
     try {
-      const r = await fetch("/api/share", { method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ enabled }) }).then((x) => x.json());
+      const r = await sharePost("/api/share", { enabled });
       if (!r.ok) throw new Error(r.error || "切换失败");
       if (r.token) localStorage.setItem("wb.token", r.token);  // 新令牌存下，会话过期可静默续期
       for (let i = 0; i < 20; i++) {
         await new Promise((res) => setTimeout(res, 500));
         try {
           const ji = await api("/api/agent-gw/join-info");
+          if (ji._guestDenied) throw new Error("需要管理员会话");
           if (!!ji.exposed === enabled) {
+            _inviteCache.at = 0;
             toast(enabled
-              ? `局域网共享已开启 ✓ 地址 ${ji.base_url}（令牌已存本机，见 lan-token.txt）`
+              ? `局域网共享已开启 ✓ 地址 ${ji.base_url}`
               : "已停止共享，回到仅本机 ✓");
             window.dispatchEvent(new CustomEvent("wb-share-changed",
               { detail: { exposed: enabled } }));
@@ -647,7 +676,6 @@ async function renderGwShare() {
       toast(e.message, true);
     } finally {
       btn.disabled = false; btn.textContent = label;
-      renderBoard2();
     }
   };
   const onBtn = document.getElementById("gwShareOn");
@@ -659,5 +687,46 @@ async function renderGwShare() {
   if (offBtn) offBtn.onclick = () => {
     if (!confirm("停止后局域网内将无法访问（已入网 AI 的密钥保留，下次开启即恢复）。继续？")) return;
     doShare(false, offBtn);
+  };
+}
+
+/* 非管理员看到的接入页：共享状态照常可看（不是秘密），管理操作需要登录。
+ * 服务器本机的浏览器会自动登录，走不到这里；这里服务的是「其他电脑上的管理员」。 */
+async function renderGwShareGuest(host, info) {
+  const hello = await api("/api/agent-gw/hello").catch(() => null);
+  const on = !!(hello && hello.exposed);
+  const base = (hello && hello.base_url) || "";
+  host.innerHTML = `<div class="panel gw-share${on ? " on" : ""}">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <h3 style="margin:0">让其他 AI 接入 <span class="muted">${on ? "局域网共享中" : "当前仅本机"}</span></h3>
+      <span class="badge" style="--b-c:${on ? "#34d399" : "#94a3b8"}">${on ? "🟢 已开放" : "未开放"}</span>
+    </div>
+    ${on && base ? `<div class="gw-big-code"><code>${esc(base)}</code>
+      <button class="small copy-btn" data-gwcopy="${esc(base)}">复制</button></div>` : ""}
+    <div class="gw-step" style="margin-top:12px"><span class="n">🔑</span><div>
+      <div class="t">管理操作需要管理员登录</div>
+      <div class="d">入网码、介入提示词、开关共享、注册/吊销 AI 只对管理员开放。
+        在<b>运行工作台的那台电脑</b>上打开本页会自动登录；在其他电脑上请输入启动窗口里「令牌」一行的访问令牌。</div>
+      <div class="row" style="margin-top:8px">
+        <button class="small primary" id="gwLogin">🔑 输入访问令牌</button>
+      </div>
+      <div id="gwLoginErr" class="muted" style="margin-top:6px;font-size:11.5px">${esc(info?.error && !info._guestDenied ? info.error : "")}</div>
+    </div></div>
+  </div>`;
+  host.querySelectorAll("[data-gwcopy]").forEach((b) => { b.onclick = () => copyText(b.dataset.gwcopy, "已复制 ✓"); });
+  const lg = document.getElementById("gwLogin");
+  if (lg) lg.onclick = async () => {
+    const t = prompt("输入访问令牌（wb_ 开头，在服务器启动窗口的「令牌」一行）：");
+    if (!t) return;
+    lg.disabled = true;
+    if (await loginWithToken(t)) {
+      toast("已登录为管理员 ✓");
+      _inviteCache.at = 0;
+      window.dispatchEvent(new CustomEvent("wb-share-changed", { detail: { exposed: on } }));
+      renderBoard2();
+    } else {
+      document.getElementById("gwLoginErr").textContent = "令牌无效——请核对启动窗口里的「令牌」一行（wb_ 开头）";
+      lg.disabled = false;
+    }
   };
 }

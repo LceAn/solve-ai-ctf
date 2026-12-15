@@ -3,15 +3,22 @@
 
 模型（参考 CTF-BTFly 的 per-challenge sandbox）：
 - 环境 = docker run -d 的长驻容器，挂载 case ↔ /workspace（附件进/产物出）
-- AI 经 `POST /api/agent-gw/env {slug, action:"exec", cmd}` 在容器里执行命令，
+- AI 经 `POST /api/agent-gw/env {dir, slug, action:"exec", cmd}` 在容器里执行命令，
   输出实时返回；工具链由按题类别的 ctfbox-* 镜像提供，AI 不再自行装环境
 - 生命周期：open（建）→ exec（用）→ renew（续）→ close（删）/ TTL 到期自动回收
 - 注册表落盘 workbench-data/env-registry.json，服务重启可对账（孤儿容器按名清理）
+
+Docker 调用统一走 env_builder 的前缀发现（含 `wsl --exec docker` 与路径翻译）和
+引擎状态探测：此前这里写死 `docker` + 原生 Windows 路径，docker 只装在 WSL 里的
+机器直接 500；Docker Desktop 没启动时报的是「镜像是否已构建」而不是「引擎没开」。
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -20,16 +27,55 @@ EXEC_TIMEOUT = 180
 EXEC_OUTPUT_MAX = 120 * 1024      # 单次返回上限 120KB
 CONTAINER_PREFIX = "ctfenv-"
 
-DOCKER_BIN = "docker"             # 测试可注入 fake docker
+DOCKER_BIN = "docker"             # 非 "docker" 时视为测试注入的假 docker（完整命令前缀）
+
+_PS_CACHE: dict = {"at": 0.0, "names": set(), "ok": False}
+_PS_TTL = 5.0
+_PS_LOCK = threading.Lock()
 
 
 def _docker(argv: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
-    # DOCKER_BIN 可为带参前缀（如 '"python" fake_docker.py'），便于测试注入
-    import shlex
-    prefix = shlex.split(DOCKER_BIN, posix=False) if " " in DOCKER_BIN else [DOCKER_BIN]
-    prefix = [str(x).strip('"') for x in prefix]   # Windows：剥引号
+    """跑一条 docker 命令。DOCKER_BIN 被改写 = 测试注入；否则用 env_builder 发现的前缀。"""
+    import env_builder as envb
+    if DOCKER_BIN != "docker":
+        # DOCKER_BIN 可为带参前缀（如 '"python" fake_docker.py'），便于测试注入
+        import shlex
+        prefix = shlex.split(DOCKER_BIN, posix=False) if " " in DOCKER_BIN else [DOCKER_BIN]
+        prefix = [str(x).strip('"') for x in prefix]   # Windows：剥引号
+    else:
+        prefix = envb.docker_prefix()
+        if not prefix:
+            raise RuntimeError("未找到 docker 命令：请安装 Docker Desktop 或把 docker 加入 PATH")
     return subprocess.run([*prefix, *argv], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def engine_state() -> dict:
+    """Docker 引擎状态：{"ok", "state", "detail", "hint"}。短缓存，页面轮询不堆线程。"""
+    if DOCKER_BIN != "docker":                 # 测试注入：假 docker 能跑就算可用
+        try:
+            r = _docker(["version", "--format", "1"], timeout=8)
+            ok = r.returncode == 0
+            return {"ok": ok, "state": "up" if ok else "down",
+                    "detail": "" if ok else (r.stderr or "").strip()[:200], "hint": ""}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "state": "down", "detail": repr(exc)[:200], "hint": ""}
+    import env_builder as envb
+    st = envb.docker_engine_state()
+    return {"ok": bool(st.get("ok")), "state": st.get("state", "down"),
+            "detail": st.get("detail", ""), "hint": st.get("hint", "")}
+
+
+def _docker_down() -> dict:
+    """引擎没在运行时的统一应答（可用时返回空 dict）。"""
+    st = engine_state()
+    if st["ok"]:
+        return {}
+    return {"ok": False, "code": "E_DOCKER_DOWN",
+            "error": "Docker 引擎没有在运行",
+            "detail": st.get("detail", ""),
+            "hint": st.get("hint") or "先启动 Docker Desktop（等托盘图标变绿）再开环境；"
+                                       "若 docker 只装在 WSL 里：wsl -d docker-desktop"}
 
 
 def _registry_path(root: Path) -> Path:
@@ -46,24 +92,56 @@ def _load(root: Path) -> dict:
 def _save(root: Path, data: dict) -> None:
     p = _registry_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(p)   # 原子替换：写到一半被读到不会得到坏 JSON
 
 
-def _image_for(category: str, sandbox_cfg: dict) -> str:
-    images = sandbox_cfg.get("images") or {}
-    return images.get(str(category or "").lower()) or sandbox_cfg.get("image", "ctfbox-misc:0.1.0")
+def container_name(slug: str) -> str:
+    """容器名只接受 [A-Za-z0-9][A-Za-z0-9_.-]：ASCII slug 原样沿用，含其他字符时
+    去掉非法字符并追加稳定短哈希（旧数据里的中文 slug 也能开环境）。"""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "", slug).strip("._-")[:40]
+    if safe == slug:
+        return f"{CONTAINER_PREFIX}{slug}"[:60]
+    digest = hashlib.sha1(slug.encode("utf-8")).hexdigest()[:8]
+    return f"{CONTAINER_PREFIX}{(safe or 'ch')[:40]}-{digest}"
+
+
+def _running_containers() -> tuple[set[str], bool]:
+    """docker ps 的容器名集合（5s 缓存）；返回 (names, docker_ok)。
+
+    引擎没在运行时不再去跑 docker ps（总览每次渲染都会来问一次状态，
+    Docker Desktop 没开时每次白等一个报错返回）。
+    """
+    with _PS_LOCK:
+        if time.time() - _PS_CACHE["at"] < _PS_TTL:
+            return set(_PS_CACHE["names"]), _PS_CACHE["ok"]
+    names: set[str] = set()
+    ok = False
+    if engine_state()["ok"]:
+        try:
+            r = _docker(["ps", "--format", "{{.Names}}"], timeout=15)
+            ok = r.returncode == 0
+            names = {ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()}
+        except Exception:  # noqa: BLE001  超时 / 引擎没起：按「都不在运行」处理
+            ok = False
+    with _PS_LOCK:
+        _PS_CACHE.update(at=time.time(), names=names, ok=ok)
+    return set(names), ok
+
+
+def invalidate_ps_cache() -> None:
+    with _PS_LOCK:
+        _PS_CACHE["at"] = 0.0
 
 
 def status(root: Path, slug: str = "") -> dict:
     """环境状态（slug 空返回全部）。容器实际存在性以 docker ps 为准（防注册表漂移）。"""
     data = _load(root)
     envs = data.get("envs", {})
-    alive = set()
-    try:
-        r = _docker(["ps", "--format", "{{.Names}}"])
-        alive = {l.strip() for l in (r.stdout or "").splitlines() if l.strip()}
-    except Exception:  # noqa: BLE001
-        pass
+    if slug and slug not in envs:
+        return {}
+    alive, _ = _running_containers()
     now = time.time()
     out = {}
     for s, e in envs.items():
@@ -77,13 +155,42 @@ def status(root: Path, slug: str = "") -> dict:
             "started_at": e.get("started_at"),
             "remaining_s": max(0, int(exp - now)) if e.get("container") in alive else 0,
             "last_cmd": e.get("last_cmd", ""),
+            "last_cmd_at": e.get("last_cmd_at", ""),
+            "case_dir": e.get("case_dir", ""),
+            "category": e.get("category", ""),
         }
     return out
+
+
+def _pick_image(comp_dir: Path, slug: str, category: str, cfg: dict) -> tuple[str, str, str]:
+    """选镜像：case 显式 → 题目层构建产物 → spec 钉的 base → 比赛层 → 题型层 → 兜底。
+
+    返回 (image, source, explicit_missing)。
+    """
+    import env_builder as envb
+    try:
+        pick = envb.resolve_image(comp_dir, slug, category,
+                                  default_image=cfg.get("image", "ctfbox-misc:0.1.0"),
+                                  category_images=cfg.get("images") or None)
+        if pick.get("ok"):
+            image = str(pick.get("image") or "")
+        else:
+            # 没有任何候选镜像存在：取优先级最高的那个（题型层），好给出「去构建它」的提示；
+            # resolve_image 在这种情况下 image 字段落的是最后的兜底镜像，不是想要的那个
+            image = str(pick.get("preferred") or pick.get("image") or "")
+        return (image or str(cfg.get("image") or "ctfbox-misc:0.1.0"),
+                str(pick.get("source") or ""), str(pick.get("explicit_missing") or ""))
+    except Exception:  # noqa: BLE001  spec 坏了不该挡住开环境：退回题型镜像
+        return (str((cfg.get("images") or {}).get(str(category or "").lower())
+                    or cfg.get("image", "ctfbox-misc:0.1.0")), "category", "")
 
 
 def open_env(root: Path, comp_dir: Path, case_dir: Path, slug: str,
              category: str, network: str = "") -> dict:
     """开环境（幂等：同题已有活容器直接续期返回）。"""
+    down = _docker_down()
+    if down:
+        return down
     data = _load(root)
     env = data["envs"].get(slug)
     if env:
@@ -97,32 +204,59 @@ def open_env(root: Path, comp_dir: Path, case_dir: Path, slug: str,
         close(root, slug)   # 注册表残留但容器已死 → 清掉重建
         data = _load(root)
 
+    import env_builder as envb
     import wb_sandbox
     cfg = wb_sandbox.sandbox_config()
-    image = _image_for(category, cfg)
+    image, source, explicit_missing = _pick_image(comp_dir, slug, category, cfg)
+    if explicit_missing:
+        return {"ok": False, "code": "E_IMAGE_MISSING",
+                "error": f"case 指定的镜像不存在：{image}",
+                "hint": "先构建该镜像（环境页「构建」），或改掉 case.json 里的 env.image"}
+    # 本地没有该镜像就直接说清楚——否则 docker run 会去 Docker Hub 拉一个不存在的名字，
+    # 等半天网络超时后报一句难懂的 pull access denied
+    if DOCKER_BIN == "docker" and not envb.docker_image_exists(image):
+        kind = "标准题型镜像" if source == "category" else "镜像"
+        return {"ok": False, "code": "E_IMAGE_MISSING",
+                "error": f"{kind} {image} 还没有构建",
+                "hint": "到「环境」页的标准环境里构建，或手动："
+                        "docker build -t " + image + " solve-ai-ctf/workbench/docker/"
+                        + (str(category or "misc").lower() if source == "category" else "<目录>")}
     net = network or cfg.get("network", "none")
-    container = f"{CONTAINER_PREFIX}{slug}"[:60]
+    container = container_name(slug)
     workbench_dir = Path(__file__).resolve().parent
-    argv = ["run", "-d", "--name", container,
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    caps = ["--cap-drop", "ALL"]
+    if str(category or "").lower() == "pwn":
+        caps += ["--cap-add", "SYS_PTRACE"]   # 容器内 gdb 调试需要（与沙箱任务策略一致）
+    argv = ["run", "-d", "--name", container, *caps,
+            "--security-opt", "no-new-privileges",
             "--memory", cfg.get("memory", "2g"), "--cpus", str(cfg.get("cpus", "2")),
             "--pids-limit", str(cfg.get("pids", 256)),
             "--network", net,
-            "-v", f"{case_dir}:/workspace",
-            "-v", f"{workbench_dir}:/solver:ro",
+            "-v", f"{envb.docker_path(case_dir)}:/workspace",
+            "-v", f"{envb.docker_path(workbench_dir)}:/solver:ro",
             "-w", "/workspace", image, "sleep", "infinity"]
-    r = _docker(argv, timeout=120)
+    try:
+        r = _docker(argv, timeout=120)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "code": "E_DOCKER_TIMEOUT",
+                "error": "docker run 120 秒无响应（镜像首次拉取或引擎卡住）",
+                "hint": f"镜像 {image}；网络受限时可先手动 docker pull"}
+    except (RuntimeError, OSError) as exc:
+        return {"ok": False, "code": "E_DOCKER_DOWN", "error": str(exc)}
     if r.returncode != 0:
-        return {"ok": False, "error": f"docker run 失败：{(r.stderr or r.stdout).strip()[-200:]}",
-                "hint": f"镜像 {image} 是否已构建？（workbench/docker/README.md）"}
+        return {"ok": False,
+                "error": f"docker run 失败：{(r.stderr or r.stdout).strip()[-300:]}",
+                "hint": f"镜像 {image} 是否已构建？构建方法见 workbench/docker/README.md"}
     now = time.time()
     data["envs"][slug] = {
-        "container": container, "image": image, "category": category,
+        "container": container, "image": image, "image_source": source,
+        "category": category, "network": net,
         "comp": comp_dir.name, "case_dir": str(case_dir),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "expires_ts": now + ENV_TTL_SECONDS,
     }
     _save(root, data)
+    invalidate_ps_cache()
     return {"ok": True, "slug": slug, "container": container, "image": image,
             "workspace": "/workspace", "expires_ts": now + ENV_TTL_SECONDS,
             "hint": "附件在 /workspace（读写），解题脚本与产物写 /workspace/work/ 会直接落回 case 目录"}
@@ -135,12 +269,23 @@ def exec_cmd(root: Path, slug: str, cmd: str, workdir: str = "/workspace") -> di
     env = _load(root)["envs"].get(slug)
     if not env or not status(root, slug).get(slug, {}).get("running"):
         return {"ok": False, "error": "环境未开启（先 action:open）", "code": "E_ENV_NOT_OPEN"}
-    r = _docker(["exec", "-w", workdir, env["container"], "sh", "-lc", cmd],
-                timeout=EXEC_TIMEOUT)
+    try:
+        r = _docker(["exec", "-w", workdir, env["container"], "sh", "-lc", cmd],
+                    timeout=EXEC_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # 超时只结束了 docker 客户端，容器里的进程可能还在跑——必要时 close 重开
+        return {"ok": False, "code": "E_EXEC_TIMEOUT",
+                "error": f"命令超过 {EXEC_TIMEOUT}s 未结束，已停止等待",
+                "hint": "长任务请放后台（nohup … &）后分次查看输出，或 close 后重开环境"}
+    except (RuntimeError, OSError) as exc:
+        return {"ok": False, "code": "E_DOCKER_DOWN", "error": str(exc)}
     data = _load(root)
     if slug in data["envs"]:
         data["envs"][slug]["last_cmd"] = str(cmd)[:120]
         data["envs"][slug]["last_cmd_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        # 滑动 TTL：有人在用就一直续，闲置满 TTL 才回收（此前是绝对时限，
+        # 连续解题超过 2 小时的环境会被看门狗中途杀掉）
+        data["envs"][slug]["expires_ts"] = time.time() + ENV_TTL_SECONDS
         _save(root, data)
     out = (r.stdout or "") + (("\n[stderr]\n" + r.stderr) if r.stderr else "")
     return {"ok": r.returncode == 0, "exit": r.returncode,
@@ -166,6 +311,7 @@ def close(root: Path, slug: str) -> dict:
         _docker(["rm", "-f", env["container"]], timeout=30)
     except Exception:  # noqa: BLE001
         pass
+    invalidate_ps_cache()
     return {"ok": True, "closed": 1}
 
 

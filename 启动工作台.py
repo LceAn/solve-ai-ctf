@@ -29,17 +29,7 @@ argv = ["server.py", "--port", "8787", "--open"]
 if user and not user[0].startswith("--"):          # 旧用法：首个位置参数 = 比赛目录
     argv += ["--competition", user[0]]
     user = user[1:]
-if "--competition" not in argv and "--competition" not in user:
-    # 不再硬编码 demo-env（多数环境没有该目录，一启动就 unknown competition）：
-    # 自动挑第一个已初始化的比赛，保持"双击即用"。
-    comps_dir = DATA_ROOT / "比赛"
-    pick = ""
-    if comps_dir.is_dir():
-        for d in sorted(comps_dir.iterdir(), key=lambda p: p.name):
-            if d.is_dir() and (d / "competition.json").is_file():
-                pick = d.name
-                break
-    if pick:
-        argv += ["--competition", pick]
+# 不再替服务端挑默认比赛：server 自己按「第一个已初始化的比赛」选，启动横幅、
+# /api/competitions 与页面三处才是同一个答案（此前各挑各的，互相矛盾）。
 sys.argv = argv + user                              # wb_http.main() 直接解析 sys.argv
 raise SystemExit(wb.main())

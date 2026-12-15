@@ -429,7 +429,7 @@ def _m_docker(docker: dict | None, sandbox: dict | None) -> dict:
     detail = f"引擎 {ver} · " + (f"沙箱开启（{len(images)} 类镜像）" if enabled
                                  else "沙箱关闭（宿主直跑）")
     return _mod("docker", "Docker 与沙箱", GROUPS[1],
-                "online" if (enabled or not images) else "online",
+                "online",
                 detail,
                 [{"label": "引擎", "value": ver.split()[0] if ver else "—"},
                  {"label": "沙箱", "value": "开" if enabled else "关"},
@@ -582,17 +582,21 @@ def _m_export(scan: dict) -> dict:
 
 
 def _m_board(scan: dict) -> dict:
+    """排行榜数据（成就页已下线，这里不再统计成就；新装机没有提交记录不算故障）。"""
     db = _db_counts()
     metrics = [{"label": "队伍", "value": str(db["teams"])},
-               {"label": "提交", "value": str(db["submissions"])},
-               {"label": "成就", "value": str(db["achievements"])}]
+               {"label": "提交", "value": str(db["submissions"])}]
     if not db["ok"]:
-        return _mod("board", "积分与成就", GROUPS[3], "degraded",
+        if db["error"] == "库未创建":
+            return _mod("board", "排行榜数据", GROUPS[3], "off",
+                        "还没有提交记录——第一次 live 提交后自动建库", metrics,
+                        probe="只读打开 leaderboard.db", link="?tab=leaderboard",
+                        hint="Flag 审核页放行一次 live 提交后，这里会出现积分榜")
+        return _mod("board", "排行榜数据", GROUPS[3], "degraded",
                     f"排行榜库不可用：{db['error']}", metrics,
-                    probe="只读打开 leaderboard.db",
-                    hint="调用一次 achievement.check 会自动建表")
-    return _mod("board", "积分与成就", GROUPS[3], "online",
-                f"{db['teams']} 支队伍 · {db['achievements']} 个成就解锁", metrics,
+                    probe="只读打开 leaderboard.db", link="?tab=leaderboard")
+    return _mod("board", "排行榜数据", GROUPS[3], "online",
+                f"{db['teams']} 支队伍 · {db['submissions']} 条提交", metrics,
                 probe="只读打开 leaderboard.db", link="?tab=leaderboard")
 
 

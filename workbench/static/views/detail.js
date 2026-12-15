@@ -1,9 +1,10 @@
 /* ---------------- ② 题目详情（工作区式子页签） ---------------- */
 import { S } from "../state.js";
 import { $, $$, esc, fmtSize, fmtTime, toast, copyText, snapshotDetailForms, restoreDetailForms } from "../ui.js";
-import { api, post, authHeaders } from "../api.js";
+import { api, post, authHeaders, apiFetch } from "../api.js";
 import { statusLabel, catColor, statusColor } from "./board.js";
 import { openSubmitModal } from "./flags.js";
+import { imageBadge, dockerStateLabel } from "./env.js";
 import { doAction, loadCase, loadCompetition, refreshCase, setTab } from "../app.js";
 
 export const DETAIL_TABS = [
@@ -411,7 +412,7 @@ export async function dOverview(c, k) {
         </div>`;
       const g = document.getElementById("ovOpenEnv");
       if (g) g.onclick = async () => {
-        const r = await fetch("/api/agent-gw/env", { method: "POST",
+        const r = await apiFetch("/api/agent-gw/env", { method: "POST",
           headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ dir: S.dir, slug: S.slug, action: "open" }) })
           .then((x) => x.json()).catch(() => ({ ok: false }));
@@ -1022,7 +1023,7 @@ export async function dEnv(c, k) {
   } catch (e) { body.innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`; return; }
 
   const envAction = async (action, extra) => {
-    const r = await fetch("/api/agent-gw/env", { method: "POST",
+    const r = await apiFetch("/api/agent-gw/env", { method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ dir: S.dir, slug: S.slug, action, ...(extra || {}) }) })
       .then((x) => x.json()).catch((e2) => ({ ok: false, error: String(e2) }));
@@ -1058,7 +1059,7 @@ export async function dEnv(c, k) {
       </div>
       <pre class="term-body" id="envOut" style="min-height:120px">（命令在工作目录 /workspace 执行；输出即容器 stdout）</pre>
     </div>` : ""}
-    ${await envImageSection(c)}"`;
+    ${await envImageSection(c)}`;
 
   const open = document.getElementById("envOpen");
   if (open) open.onclick = () => envAction("open");
@@ -1074,7 +1075,7 @@ export async function dEnv(c, k) {
     const op = b.dataset.envop;
     b.disabled = true; b.textContent = op === "build" ? "构建中…" : "验证中…";
     try {
-      const r = await fetch(`/api/env/${op}`, { method: "POST",
+      const r = await apiFetch(`/api/env/${op}`, { method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ dir: S.dir, slug: b.dataset.slug }) })
         .then((x) => x.json()).catch((e2) => ({ ok: false, error: String(e2) }));
@@ -1094,7 +1095,7 @@ export async function dEnv(c, k) {
     if (!c2) return;
     out.textContent = "执行中…";
     run.disabled = true;
-    const r = await fetch("/api/agent-gw/env", { method: "POST",
+    const r = await apiFetch("/api/agent-gw/env", { method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ dir: S.dir, slug: S.slug, action: "exec", cmd: c2 }) })
       .then((x) => x.json()).catch((e2) => ({ ok: false, error: String(e2) }));
@@ -1134,8 +1135,7 @@ async function envImageSection(c) {
         : `
           <div class="fact-row" style="margin:0">
             <span class="mono">${esc(catImg.image || "?")}</span>
-            ${catImg.ok === true ? '<span class="badge" style="--b-c:#34d399">本地已有</span>'
-              : catImg.ok === false ? '<span class="badge" style="--b-c:#f87171">未构建</span>' : ""}
+            ${catImg.ok === undefined && st.docker_ok ? "" : imageBadge(st, catImg.ok === true, "本地已有", "未构建")}
             <span class="muted">${esc(catImg.size || "")}</span>
             <span class="spacer" style="flex:1"></span>
             <button class="small" data-envop="build" data-slug="${esc(S.slug)}">🔨 构建本题定制镜像</button>
@@ -1146,11 +1146,11 @@ async function envImageSection(c) {
     <div class="col-side">
       <div class="panel">
         <h3>🗂️ 全部题型镜像</h3>
+        ${st.docker_ok ? "" : `<p class="muted" style="margin:0 0 6px;font-size:12px">Docker ${esc(dockerStateLabel(st))}，镜像在不在暂时查不到 —— ${esc(st.docker_hint || "请先启动 Docker Desktop")}</p>`}
         <table style="font-size:12px">
           ${Object.entries(l1).map(([cat, img]) => `
             <tr><td>${cat === (c.category || "misc") ? "<b>" + esc(cat) + "</b>" : esc(cat)}</td>
-            <td>${img.ok ? '<span class="badge" style="--b-c:#34d399">✓</span>'
-                : '<span class="badge" style="--b-c:#f87171">✗</span>'}</td>
+            <td>${imageBadge(st, img.ok, "✓", "✗")}</td>
             <td class="muted" style="font-size:11px">${esc(img.size || "")}</td></tr>`).join("")}
         </table>
       </div>

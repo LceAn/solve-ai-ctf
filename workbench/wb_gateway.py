@@ -33,6 +33,26 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import shutil
+import sys
+import threading
+import functools
+
+# 名册读改写串行化：ThreadingHTTPServer 下多个 agent 同时心跳/认领/写 case 时，
+# 无锁的 load→改→save 会互相覆盖；非原子写被另一线程读到半截会解析失败，
+# 旧实现把失败当「空名册」返回，下一次 save 就把全部 AI 与认领清空了。
+_STORE_LOCK = threading.RLock()
+
+
+def _locked(fn):
+    """把「加载→修改→落盘」整段临界区包进 _STORE_LOCK（可重入：函数间互相调用）。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _STORE_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 AGENT_STATUSES = ("working", "thinking", "idle")   # AG-06：心跳状态白名单
 CONTRACT_VERSION = "1.1"                              # AG-17：契约版本
 FLAG_MASK_RE = __import__("re").compile("(?i)(flag|ctf|hkcert|dasctf)" + chr(123) + "[^}]{2,120}" + chr(125))
@@ -61,6 +81,7 @@ def _slug_exists(root: Path, slug: str) -> bool:
     return False
 
 
+@_locked
 def claim_ttl_of(root: Path, agent_id: str) -> list[dict]:
     """AG-04：某 agent 全部活跃认领的 TTL 视图（含剩余秒）。"""
     data = _load(root)
@@ -81,6 +102,7 @@ def claim_ttl_of(root: Path, agent_id: str) -> list[dict]:
     return out
 
 
+@_locked
 def whoami(root: Path, key: str) -> dict:
     """AG-03：agent 自检——身份 + 有效认领（TTL）+ 服务器时间。
 
@@ -102,6 +124,7 @@ def whoami(root: Path, key: str) -> dict:
             "server_time": time.strftime("%Y-%m-%dT%H:%M:%S")}
 
 
+@_locked
 def gw_events(root: Path, since: int = 0) -> dict:
     """AG-13：网关事件流（增量）。事件在关键协作动作里追加。"""
     data = _load(root)
@@ -118,6 +141,7 @@ def _emit(data: dict, tag: str, kind: str, slug: str = "", detail: str = "") -> 
         "tag": tag, "kind": kind, "slug": slug, "detail": str(detail)[:200]})
 
 
+@_locked
 def challenges_readonly(root: Path, comp_dir: Path) -> list[dict]:
     """AG-01：只读题目列表（绝不触发认领）——给"先看看有什么"的场景。"""
     from wb_core import competition_view
@@ -156,37 +180,106 @@ def _store_path(root: Path) -> Path:
 
 _DIR_CACHE: dict[str, tuple[float, dict]] = {}
 _DIR_TTL = 2.0  # R137：读缓存 2s——写路径（register/claim/revoke 等）都直接落盘并清缓存
+_LAST_GOOD: dict[str, dict] = {}   # 最后一次成功读到的数据：磁盘文件写坏时的兜底
 
 
 def _dir_cache_clear() -> None:
     _DIR_CACHE.clear()
 
 
-def _load(root: Path) -> dict:
-    """R137：mtime 签名缓存（写路径清缓存），面板高频刷新免重复读盘解析。"""
-    p = _store_path(root)
-    try:
-        st = p.stat()
-        sig = f"{int(st.st_mtime * 1000)}-{st.st_size}"
-        hit = _DIR_CACHE.get(str(p))
-        if hit and hit[0] == sig:
-            return hit[1]
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data.setdefault("agents", [])
-            data.setdefault("claims", [])
-            _DIR_CACHE[str(p)] = (sig, data)
-            return data
-    except (OSError, json.JSONDecodeError):
-        pass
+def _fresh() -> dict:
     return {"agents": [], "claims": []}
 
 
+def _file_sig(st) -> str:
+    return f"{int(st.st_mtime * 1000)}-{st.st_size}"
+
+
+@_locked
+def _load(root: Path) -> dict:
+    """mtime 签名缓存（写路径直接落盘并刷新缓存），面板高频刷新免重复读盘解析。"""
+    p = _store_path(root)
+    key = str(p)
+    try:
+        sig = _file_sig(p.stat())
+    except OSError:
+        return _fresh()            # 文件不存在：首次运行的空名册
+    hit = _DIR_CACHE.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
+    data = _read_store(p)
+    if data is None:
+        # 读到坏文件绝不能当成空名册——那会让下一次 _save 把全部 AI 与认领清空。
+        # 优先用内存里最后一次正确数据（比磁盘备份新）；冷启动没有内存数据时退回备份；
+        # 两者都没有才明确报错，绝不返回空名册。
+        if key in _LAST_GOOD:
+            print(f"[gateway] {p.name} 无法解析，沿用内存中最后一次正确数据", file=sys.stderr)
+            return _LAST_GOOD[key]
+        data = _read_store(_bak_path(p))
+        if data is not None:
+            print(f"[gateway] {p.name} 无法解析，已回退到 {p.name}.bak", file=sys.stderr)
+    if data is None:
+        raise RuntimeError(f"{p.name} 无法解析且没有可用的备份，已拒绝继续以免清空名册")
+    if not isinstance(data, dict):
+        data = _fresh()
+    data.setdefault("agents", [])
+    data.setdefault("claims", [])
+    _LAST_GOOD[key] = data
+    _DIR_CACHE[key] = (sig, data)
+    return data
+
+
+def _bak_path(p: Path) -> Path:
+    return p.with_name(p.name + ".bak")
+
+
+def _read_store(p: Path) -> dict | None:
+    """读一份名册 JSON；不存在/损坏返回 None（外部进程写到一半时稍等重读）。"""
+    data, last_err = None, None
+    for _ in range(3):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            break
+        except (OSError, json.JSONDecodeError) as exc:
+            last_err = exc
+            time.sleep(0.05)
+    return data if isinstance(data, dict) else None
+
+
+@_locked
 def _save(root: Path, data: dict) -> None:
     p = _store_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    _DIR_CACHE.clear()  # R137：写后失效
+    _assert_not_wiping(p, data)
+    if p.exists():
+        try:                       # 覆盖前留一份：主文件损坏时可回退
+            shutil.copy2(p, _bak_path(p))
+        except OSError:
+            pass
+    tmp = p.with_name(f"{p.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    for attempt in range(5):       # Windows：目标被杀软/编辑器短暂占用时 os.replace 会 PermissionError
+        try:
+            os.replace(tmp, p)
+            break
+        except PermissionError:
+            if attempt == 4:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    try:
+        _DIR_CACHE[str(p)] = (_file_sig(p.stat()), data)   # 写后即缓存，同对象
+    except OSError:
+        _DIR_CACHE.pop(str(p), None)
+
+
+def _assert_not_wiping(p: Path, data: dict) -> None:
+    """防清空护栏：没有任何接口会删光 agent，空数据落盘只可能是加载出错。"""
+    if any(data.get(k) for k in ("agents", "claims", "handoffs", "events")):
+        return
+    on_disk = _read_store(p)
+    if on_disk and (on_disk.get("agents") or on_disk.get("handoffs")):
+        raise RuntimeError("拒绝写入：新数据为空而磁盘上有名册（防止把全部 AI 与认领清空）")
 
 
 def _key_hash(key: str) -> str:
@@ -211,6 +304,7 @@ def read_join_token(root: Path) -> str:
         return ""
 
 
+@_locked
 def rotate_join_token(root: Path) -> str:
     """生成新入网码（旧码立即失效）。空串=关闭自助入网。"""
     token = JOIN_PREFIX + secrets.token_urlsafe(18)
@@ -224,10 +318,12 @@ def rotate_join_token(root: Path) -> str:
     return token
 
 
+@_locked
 def ensure_join_token(root: Path) -> str:
     return read_join_token(root) or rotate_join_token(root)
 
 
+@_locked
 def disable_join(root: Path) -> None:
     _join_path(root).write_text("", encoding="utf-8")
 
@@ -255,6 +351,7 @@ def _find_agent(data: dict, key: str) -> dict | None:
     return None
 
 
+@_locked
 def register(root: Path, name: str, capabilities: list[str], role: str = "",
              label: str = "", note: str = "", unique: bool = False) -> dict:
     """注册 agent：返回明文密钥（仅此一次）。role: solver | observer。
@@ -368,6 +465,7 @@ def onboarding_payload(base_url: str = "", join_required: bool = True) -> dict:
     }
 
 
+@_locked
 def join(root: Path, join_token: str, name: str = "", label: str = "",
          capabilities: list[str] | None = None, role: str = "solver",
          base_url: str = "") -> dict:
@@ -395,6 +493,7 @@ def join(root: Path, join_token: str, name: str = "", label: str = "",
     return result
 
 
+@_locked
 def label(root: Path, key: str, label=_UNSET, note=_UNSET,
           role=_UNSET, capabilities=_UNSET) -> dict:
     """agent 给自己打标签：展示名 / 备注 / 角色 / 能力，全部可随时改。"""
@@ -425,19 +524,29 @@ def label(root: Path, key: str, label=_UNSET, note=_UNSET,
     return {"ok": True, "agent": {k: v for k, v in agent.items() if k != "key_hash"}}
 
 
+@_locked
 def authenticate(root: Path, key: str) -> dict | None:
-    """验证 agent key，命中则刷新 last_seen 并返回 agent。失效/吊销返回 None。"""
+    """验证 agent key，命中则刷新 last_seen 并返回 agent。失效/吊销返回 None。
+
+    每个带 agent key 的请求都会走到这里：last_seen 按分钟节流落盘（此前每个请求都
+    把整份名册重写一遍，既慢又放大并发写坏文件的概率）。
+    """
     if not key or not key.startswith(KEY_PREFIX):
         return None
     data = _load(root)
     agent = _find_agent(data, key)
     if agent is None:
         return None
-    agent["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    _save(root, data)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if str(agent.get("last_seen") or "")[:16] != now[:16]:
+        agent["last_seen"] = now
+        _save(root, data)
+    else:
+        agent["last_seen"] = now     # 仅更新内存缓存（缓存对象与落盘对象同一份）
     return agent
 
 
+@_locked
 def heartbeat(root: Path, key: str, status: str = "", current_slug: str = "",
               note=_UNSET) -> dict:
     """心跳：一次加载一次落盘（旧实现 authenticate 后再 _load 会把状态写丢）。"""
@@ -484,6 +593,7 @@ def _expire_claims(data: dict) -> None:
     data["claims"] = alive
 
 
+@_locked
 def active_claims(root: Path) -> list[dict]:
     """R152：只读过期过滤后的活跃认领（内存过滤，不写盘）。
 
@@ -495,6 +605,7 @@ def active_claims(root: Path) -> list[dict]:
     return data.get("claims", [])
 
 
+@_locked
 def claim(root: Path, key: str, slug: str, co: bool = False) -> dict:
     """认领题目。R183：他人已认领时带 co=true 加入共解（同题多方向并行），
     不带 co 维持旧独占报错（错误信息提示 co 选项）。"""
@@ -526,6 +637,7 @@ def claim(root: Path, key: str, slug: str, co: bool = False) -> dict:
             "co_solving": len(holders) > 1, "holders": holders}
 
 
+@_locked
 def release(root: Path, key: str, slug: str = "") -> dict:
     agent = authenticate(root, key)
     if agent is None:
@@ -541,6 +653,7 @@ def release(root: Path, key: str, slug: str = "") -> dict:
     return {"ok": True, "released": before - len(data.get("claims", []))}
 
 
+@_locked
 def directory(root: Path) -> dict:
     """名册（脱敏）：agents（含活性分钟数）+ 当前 claims + 最近交接。"""
     data = _load(root)
@@ -580,6 +693,7 @@ def directory(root: Path) -> dict:
     return {"agents": agents, "claims": data.get("claims", []), "handoffs": handoffs}
 
 
+@_locked
 def revoke(root: Path, agent_id: str) -> dict:
     """吊销 agent：密钥立即失效（agent 记录保留供审计）。"""
     data = _load(root)
@@ -597,33 +711,56 @@ def revoke(root: Path, agent_id: str) -> dict:
     return {"ok": True, "revoked": agent_id}
 
 
+def _env_hint(root: Path, comp_dir: Path, slug: str) -> str:
+    """R192：环境指引——AI 经网关在统一容器里解题，不再自行装环境。
+
+    查询可能跑 docker ps（慢），只在锁外调用；Docker 不可用时静默跳过。
+    """
+    import wb_env as _we
+    est = _we.status(root, slug).get(slug, {})
+    nl = "\n"
+
+    def body(extra: dict) -> str:
+        payload = {"dir": comp_dir.name} if comp_dir.name else {}
+        payload.update(extra)
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    if est.get("running"):
+        return (nl + nl + "# 🖥️ 本题已开容器环境（工具链齐全，勿自行安装）" + nl
+                + "在环境里执行命令：POST /api/agent-gw/env" + nl
+                + "  body: " + body({"slug": slug, "action": "exec", "cmd": "<shell 命令>"}) + nl
+                + "工作目录 /workspace（=case 目录，读写；产物写 /workspace/work/）· 剩余 "
+                + str(est.get("remaining_s", 0) // 60) + " 分钟（action:renew 续期）")
+    return (nl + nl + "# 🖥️ 解题环境（推荐）" + nl
+            + "POST /api/agent-gw/env " + body({"slug": slug, "action": "open"})
+            + " 开本题容器（按题型带工具链镜像，附件已挂 /workspace）" + nl
+            + "再逐条 exec 命令解题。避免在自己环境里装工具包。")
+
+
 def dispatch(root: Path, comp_dir: Path, key: str, *,
              category: str = "", want_slug: str = "", dry_run: bool = False) -> dict:
     """R109-L1：调度协议——"我该干哪题？"
 
     按 competition.py prioritize 的优先级公式（P×分值×紧迫度÷分钟）排序，
-    跳过已解决/已废弃与他人认领的题；已被我认领的题优先返回（续做）。
+    跳过已解决/已废弃与他人认领的题；**已被我认领的题优先返回（续做）**。
+    显式指定 want_slug 时：题在别人手上也照常接手，但以共解（claim co）加入而不是抢走。
     返回 assignment（首选+prompt）+ alternatives + situational 全局态势。
+
+    持锁段只做「选题 + 认领」；build_prompt / 容器状态查询可能跑子进程，放在锁外——
+    否则一个 agent 生成提示词期间，整个 AI 看板与所有 agent 请求都被卡住。
     """
     agent = authenticate(root, key)
     if agent is None:
         raise PermissionError("无效的 agent key")
-    from wb_core import competition_view, build_prompt, read_json, safe_join
+    from wb_core import competition_view, build_prompt
 
-    data = _load(root)
-    _expire_claims(data)
-    claims = data.get("claims", [])
-    # AG-19：认领视图限定本比赛 slug——多比赛并存时 situational 不再串场
-    _slugs_here = {e["slug"] for e in chs} if (chs := competition_view(comp_dir).get("challenges", [])) else set()
-    claim_by_slug = {c["slug"]: c for c in claims if c["slug"] in _slugs_here}
-    my_claim = next((c for c in claims if c.get("agent_id") == agent["id"]), None)
-
-    view = competition_view(comp_dir)
-    chs = view.get("challenges", [])
+    done_states = {"solved", "submitted", "closed", "abandoned", "invalid", "blocked"}
+    you = {"tag": agent.get("tag", ""), "label": agent.get("label", ""),
+           "name": agent["name"]}
 
     def priority_of(entry: dict, case: dict | None) -> float:
         status = case.get("status", "new") if case else "new"
-        if status in {"solved", "submitted", "closed", "abandoned", "invalid", "blocked"}:
+        if status in done_states:
             return 0.0
         p_solve = float(entry.get("p_solve", 0.3))
         points = float(entry.get("points") or 0.0)
@@ -632,154 +769,129 @@ def dispatch(root: Path, comp_dir: Path, key: str, *,
             1.0 if status in ("new", "triaged", "in_progress") else 0.0)
         return p_solve * points * urgency / minutes
 
-    scored = []
-    for entry in chs:
-        slug = entry["slug"]
-        if category and (entry.get("category") or "") != category:
-            continue
-        if want_slug and slug != want_slug:
-            continue
-        case = entry.get("case") or {}
-        status = case.get("status", "new")
-        # 显式指定 slug = 明确意图（交接接手场景），跳过状态过滤
-        explicit = bool(want_slug)
-        if not explicit and status in {"solved", "submitted", "closed",
-                                       "abandoned", "invalid", "blocked"}:
-            continue
-        holder = claim_by_slug.get(slug)
-        mine = bool(holder and holder.get("agent_id") == agent["id"])
-        if holder and holder.get("agent_id") != agent["id"] and not explicit:
-            continue  # 他人认领中
-        scored.append((priority_of(entry, case), entry, case, mine))
+    with _STORE_LOCK:
+        data = _load(root)
+        _expire_claims(data)
+        claims = data.get("claims", [])
+        chs = competition_view(comp_dir).get("challenges", [])
+        _slugs_here = {e["slug"] for e in chs}
+        claim_by_slug = {c["slug"]: c for c in claims if c["slug"] in _slugs_here}
+        my_before = [c["slug"] for c in claims if c.get("agent_id") == agent["id"]]
 
-    scored.sort(key=lambda x: (-x[0], x[1]["slug"]))
-    you = {"tag": agent.get("tag", ""), "label": agent.get("label", ""),
-           "name": agent["name"]}
-    if not scored:
-        return {"assignment": None,
-                "alternatives": [],
-                "you": you,
-                "situational": {"solved": sum(1 for e in chs
-                                              if (e.get("case") or {}).get("status")
-                                              in ("solved", "submitted", "closed")),
-                                "total": len(chs),
-                                "running_tasks": sum(1 for l in lanes_of(comp_dir)
-                                                     if l.get("status") == "running"),
-                                "unclaimed": 0,
-                                "note": "没有可认领的活跃题目"}}
+        scored = []
+        for entry in chs:
+            slug = entry["slug"]
+            if category and (entry.get("category") or "") != category:
+                continue
+            if want_slug and slug != want_slug:
+                continue
+            case = entry.get("case") or {}
+            if not want_slug and case.get("status", "new") in done_states:
+                continue
+            holder = claim_by_slug.get(slug)
+            mine = bool(holder and holder.get("agent_id") == agent["id"])
+            if holder and holder.get("agent_id") != agent["id"] and not want_slug:
+                continue  # 他人认领中（显式指定则照常接手，以共解加入）
+            scored.append((priority_of(entry, case), entry, case, mine))
 
-    top_pri, top_entry, top_case, top_mine = scored[0]
-    slug = top_entry["slug"]
+        scored.sort(key=lambda x: (-x[0], x[1]["slug"]))
+        # 续做优先：我已认领的题排最前（文档一直这么承诺，此前并未实现——AI 再次
+        # dispatch 可能被分到另一道题，手上那道却被新认领顶掉）
+        scored.sort(key=lambda x: not x[3])
 
-    # 未认领则顺手完成认领（原子，冲突抛错→降级为 alternatives）
-    # R114：显式指定 slug（交接接手）时强制转移认领——上一持有者的 claim 被覆盖
-    # AG-01：dry_run 只回答"将会分给你什么"，绝不触发认领
-    claimed_now = False
-    prompt = build_prompt(comp_dir, slug, "continue")
-    # R192：环境指引——AI 经网关在统一容器里解题，不再自行装环境
-    try:
-        import wb_env as _we
-        _est = _we.status(root, slug).get(slug, {})
-        _sep = chr(10)
-        if _est.get("running"):
-            prompt += (_sep + _sep + "# 🖥️ 本题已开容器环境（工具链齐全，勿自行安装）" + _sep
-                       + "在环境里执行命令：POST /api/agent-gw/env " + _sep
-                       + "  body: " + '{"slug":"' + slug + '","action":"exec","cmd":"<shell 命令>"}' + _sep
-                       + "工作目录 /workspace（=case 目录，读写；产物写 /workspace/work/）· 剩余 "
-                       + str(_est.get("remaining_s", 0) // 60) + " 分钟（action:renew 续期）")
-        else:
-            prompt += (_sep + _sep + "# 🖥️ 解题环境（推荐）" + _sep
-                       + "POST /api/agent-gw/env " + '{"slug":"' + slug + '","action":"open"}'
-                       + " 开本题容器（按题型带工具链镜像，附件已挂 /workspace）" + _sep
-                       + "再逐条 exec 命令解题。避免在自己环境里装工具包。")
-    except Exception:  # noqa: BLE001
-        pass
-    if dry_run:
-        return {"assignment": {
-                    "slug": slug, "name": top_entry.get("name", slug),
-                    "category": top_entry.get("category", ""),
-                    "points": top_entry.get("points"),
-                    "priority": round(top_pri, 2),
-                    "claimed_by_me": top_mine, "claimed_now": False,
-                    "would_assign": True, "prompt": prompt},
-                "alternatives": [{"slug": e["slug"], "name": e.get("name", ""),
-                                  "priority": round(p, 2), "points": e.get("points"),
-                                  "status": (_c or {}).get("status", "new"),
-                                  "claimed_by": (claim_by_slug.get(e["slug"]) or {}).get("agent_tag", "")}
-                                 for p, e, _c, _m in scored[1:4]],
-                "you": you, "dry_run": True,
-                "situational": {"total": len(chs), "note": "dry_run：未认领任何题目"}}
-    if not top_mine and not my_claim:
-        try:
-            claim(root, key, slug)
-            claimed_now = True
-            my_claim = {"slug": slug}
-        except ValueError as exc:
-            if want_slug and "已被" in str(exc):
-                # 显式接手：抢占他人认领（上一持有者可能已 handoff 释放但 claim 残留过期）
-                data_gw = _load(root)
-                data_gw["claims"] = [c for c in data_gw.get("claims", [])
-                                     if c.get("slug") != slug]
-                _save(root, data_gw)
-                claim(root, key, slug)
-                claimed_now = True
-                my_claim = {"slug": slug}
-            else:
-                scored = scored[1:]  # 竞态被抢 → 降级到备选
-                if scored:
-                    top_pri, top_entry, top_case, top_mine = scored[0]
-                    slug = top_entry["slug"]
-
-    # R115b：已有候选 flag 提示（AI 需知道前人是否已找到 flag，避免重复寻找）
-    cands = top_case.get("candidates") or []
-    valid_cands = [c for c in cands if c.get("status") in ("validated", "submitted", "accepted")]
-    if valid_cands:
-        sep = chr(10)
-        prompt += (sep + sep + "# 已有 flag 候选（已验证，检查是否仍有效或直接复核）" + sep
-                   + sep.join(f"- {c.get('id')}: [{c.get('status')}] {c.get('value', '')}"
-                              for c in valid_cands[:5]))
-    # R111-L3：注入最近交接简报（接手 AI 秒懂上下文）
-    handoff_note = last_handoff(root, slug)
-    if handoff_note:
-        sep = chr(10)
-        prompt += (sep + sep + "# ⚠ 交接简报（来自上一个 agent：" + handoff_note["agent_name"]
-                   + " @ " + handoff_note["time"] + "）" + sep + handoff_note["summary"]
-                   + sep + sep.join("- " + f for f in handoff_note.get("findings", [])))
-    # AG-19：备选题带状态与持有者——据此决定要不要换题
-    alternatives = [{"slug": e["slug"], "name": e.get("name", ""), "priority": round(p, 2),
+        def alternatives_of(rows: list) -> list[dict]:
+            return [{"slug": e["slug"], "name": e.get("name", ""), "priority": round(p, 2),
                      "points": e.get("points"),
                      "status": (_c or {}).get("status", "new"),
                      "claimed_by": (claim_by_slug.get(e["slug"]) or {}).get("agent_tag", "")}
-                    for p, e, _c, _m in scored[1:4]]
+                    for p, e, _c, _m in rows[:3]]
 
-    # R118：该题历史交接（新 AI 看到完整接力史）
-    handoffs_hist = [{k: h.get(k) for k in ("agent_name", "time", "summary")}
-                     for h in data.get("handoffs", []) if h.get("slug") == slug]
-    return {"assignment": {
-                "slug": slug,
-                "name": top_entry.get("name", slug),
-                "category": top_entry.get("category", ""),
-                "points": top_entry.get("points"),
-                "priority": round(top_pri, 2),
-                "claimed_by_me": True,
-                "claimed_now": claimed_now,
-                "prompt": prompt,
-            },
-            "alternatives": alternatives,
-            "handoffs": handoffs_hist,
-            "you": you,
-            "situational": {
+        def situational(note: str = "") -> dict:
+            held = {c["slug"] for c in data.get("claims", [])}
+            out = {
                 "solved": sum(1 for e in chs if (e.get("case") or {}).get("status")
                               in ("solved", "submitted", "closed")),
                 "total": len(chs),
                 "unclaimed": sum(1 for e in chs
                                  if (e.get("case") or {}).get("status")
-                                 in ("new", "triaged", "in_progress")
-                                 and e["slug"] not in claim_by_slug),
-                "claims": len(claim_by_slug),
-            }}
+                                 in ("new", "triaged", "in_progress") and e["slug"] not in held),
+                "claims": len(held & _slugs_here),
+            }
+            if note:
+                out["note"] = note
+            return out
 
+        if not scored:
+            return {"assignment": None, "alternatives": [], "you": you,
+                    "situational": situational("没有可认领的活跃题目")}
 
+        top_pri, top_entry, top_case, top_mine = scored[0]
+        slug = top_entry["slug"]
+        alternatives = alternatives_of(scored[1:])
+        handoffs_hist = [{k: h.get(k) for k in ("agent_name", "time", "summary")}
+                         for h in data.get("handoffs", []) if h.get("slug") == slug]
+        claimed_now = co = False
+        if not dry_run and not top_mine:
+            # 未认领则顺手完成认领；题在别人手上 = 以共解加入（claim co），不抢走
+            try:
+                res = claim(root, key, slug, co=bool(claim_by_slug.get(slug)))
+                claimed_now, co = True, bool(res.get("co_solving"))
+            except (ValueError, PermissionError) as exc:
+                msg = exc.args[0] if exc.args and isinstance(exc.args[0], str) else str(exc)
+                return {"assignment": None, "alternatives": alternatives, "you": you,
+                        "error": msg, "situational": situational()}
+        my_after = [c["slug"] for c in data.get("claims", [])
+                    if c.get("agent_id") == agent["id"]]
+        released = [s for s in my_before if s not in my_after]
+        situ = situational("dry_run：未认领任何题目" if dry_run else "")
+        holders = sorted({str(c.get("agent_tag") or "") for c in data.get("claims", [])
+                          if c.get("slug") == slug and c.get("agent_tag")})
+
+    # —— 锁外：慢调用（知识库子进程 / docker ps）——
+    prompt_error = ""
+    try:
+        prompt = build_prompt(comp_dir, slug, "continue")
+    except Exception as exc:  # noqa: BLE001  提示词失败不应让已认领的分配丢失
+        prompt, prompt_error = "", f"{type(exc).__name__}: {exc}"
+    try:
+        prompt += _env_hint(root, comp_dir, slug)
+    except Exception:  # noqa: BLE001  Docker 不可用不影响分配
+        pass
+    # R115b：已有候选 flag 提示（AI 需知道前人是否已找到 flag，避免重复寻找）
+    valid_cands = [c for c in (top_case.get("candidates") or [])
+                   if c.get("status") in ("validated", "submitted", "accepted")]
+    if valid_cands:
+        prompt += ("\n\n# 已有 flag 候选（已验证，检查是否仍有效或直接复核）\n"
+                   + "\n".join(f"- {c.get('id')}: [{c.get('status')}] {c.get('value', '')}"
+                               for c in valid_cands[:5]))
+    # R111-L3：注入最近交接简报（接手 AI 秒懂上下文）
+    note = last_handoff(root, slug)
+    if note:
+        prompt += ("\n\n# ⚠ 交接简报（来自上一个 agent：" + str(note.get("agent_name") or "")
+                   + " @ " + str(note.get("time") or "") + "）\n" + str(note.get("summary") or "")
+                   + "\n" + "\n".join("- " + f for f in note.get("findings", [])))
+
+    out = {"assignment": {"slug": slug, "name": top_entry.get("name", slug),
+                          "category": top_entry.get("category", ""),
+                          "points": top_entry.get("points"), "priority": round(top_pri, 2),
+                          "dir": comp_dir.name,
+                          # dry_run 只回答「将会分给你什么」；正式分配走到这里必然已持有认领
+                          "claimed_by_me": top_mine if dry_run else True,
+                          "claimed_now": claimed_now, "prompt": prompt},
+           "alternatives": alternatives, "handoffs": handoffs_hist, "you": you,
+           "situational": situ}
+    if dry_run:
+        out["dry_run"] = True
+        out["assignment"]["would_assign"] = True
+    if co:
+        out["co_solving"] = True
+        out["holders"] = holders
+    if released:
+        out["released"] = released   # 一次只持一题：换题时旧认领已自动释放
+    if prompt_error:
+        out["prompt_error"] = prompt_error
+    return out
+@_locked
 def handoff(root: Path, key: str, slug: str, summary: str,
             findings: list[str] | None = None) -> dict:
     """R111-L3：弃坑/交接声明——结构化简报写入 claims 历史并返回确认。
@@ -824,6 +936,7 @@ def handoff(root: Path, key: str, slug: str, summary: str,
     return {"ok": True, "slug": slug, "recorded": record["time"]}
 
 
+@_locked
 def last_handoff(root: Path, slug: str) -> dict | None:
     """取某题最近一条交接简报（dispatch 注入用）。"""
     data = _load(root)
@@ -831,67 +944,110 @@ def last_handoff(root: Path, slug: str) -> dict | None:
     return hs[-1] if hs else None
 
 
+def invite_prompt(base_url: str, join_token: str, dir_name: str = "",
+                  alt_urls: list[str] | None = None) -> str:
+    """给其他 AI 的完整介入提示词——全仓唯一版本。
+
+    AI 看板「复制介入提示词」与 GET /api/agent-gw/invite 都走这里（此前三份模板各自
+    漂移：有的缺同题共解、有的缺容器环境、有的把 127.0.0.1 当接入地址发给别的机器）。
+    base_url 必须是**对方机器**能访问到的地址（effective_base_url）。
+    """
+    base = (base_url or "<工作台地址>").rstrip("/")
+    api = base + "/api/"
+    d_raw = dir_name or "<比赛目录名>"
+    d = urllib.parse.quote(d_raw) if dir_name else d_raw
+    hdr = '-H "X-Agent-Key: agw_..." -H "Content-Type: application/json"'
+
+    def js(obj) -> str:
+        """bash 单引号包裹的 JSON（示例体一律经 json.dumps，保证是合法 JSON）。"""
+        return "'" + json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "'"
+
+    others = [u.rstrip("/") for u in (alt_urls or []) if u.rstrip("/") != base]
+    lines = [
+        "你是 CTF 工作台的协作 agent。下面是从入网到解题的完整步骤，命令可直接执行"
+        "（bash 写法；Windows cmd 请把 JSON 存成文件用 -d @body.json）。按 1→3 做完再开始解题。",
+        "",
+        "■ 0. 网关信息",
+        f"  接入地址：{base}",
+        *([f"  备选地址：{' 、 '.join(others)}（上面那个连不通就换）"] if others else []),
+        f"  入网码：{join_token}",
+        f"  比赛目录：{d_raw}",
+        f"  （本简报丢失也不怕：GET {api}agent-gw/hello 自举发现全部命令）",
+        "",
+        "■ 1. 入网（拿你自己的 agw_ 密钥，只显示一次，保存好）",
+        f'curl -s -X POST {api}agent-gw/join -H "Content-Type: application/json" '
+        f'-H "X-Join-Token: {join_token}" '
+        f"-d {js({'name': 'your-name', 'label': '我的专长', 'capabilities': ['web', 'crypto']})}",
+        '→ 返回 {"agent_key":"agw_...","agent":{"tag":"AI2",...},"onboarding":{...}}',
+        '之后所有请求都带 -H "X-Agent-Key: agw_..."（也接受 Authorization: Bearer agw_...）',
+        "",
+        "■ 2. 自检 → 打标签 → 心跳",
+        f'curl -s {api}agent-gw/whoami -H "X-Agent-Key: agw_..."          # 身份 / 认领 / 剩余时间',
+        f"curl -s -X POST {api}agent-gw/label {hdr} "
+        f"-d {js({'label': '主攻 Web', 'note': '当前思路一句话', 'capabilities': ['web', 'php']})}",
+        f"curl -s -X POST {api}agent-gw/heartbeat {hdr} "
+        f"-d {js({'status': 'working', 'current_slug': '<slug>'})}      # 每 5 分钟一次",
+        "   status 取值 working / thinking / idle；label ≤24 字、note ≤160 字，随时可改",
+        "",
+        "■ 3. 领题（按优先级自动分配 + 认领，TTL 45 分钟，心跳续命）",
+        "先看有什么题（只读，绝不占题）：",
+        f'curl -s "{api}agent-gw/challenges?dir={d}" -H "X-Agent-Key: agw_..."',
+        f"试分配（不认领）：{api}agent-gw/dispatch?dir={d}&dry_run=1",
+        "正式领题：",
+        f'curl -s "{api}agent-gw/dispatch?dir={d}" -H "X-Agent-Key: agw_..."',
+        "→ assignment.prompt = 题面 + 上下文 + 前任交接简报，照它开工",
+        "指定某题，或和别人同题共解（多 AI 各走各的方向，不是抢题）：",
+        f"curl -s -X POST {api}agent-gw/claim {hdr} -d {js({'slug': '<slug>', 'co': True})}",
+        "同一时刻只持有一道题（共解除外）；想换题先 handoff。",
+        "",
+        "■ 4. 题目容器环境（推荐：在统一环境里解题，不要自己 pip / apt 装环境）",
+        f"curl -s -X POST {api}agent-gw/env {hdr} "
+        f"-d {js({'dir': d_raw, 'slug': '<slug>', 'action': 'open'})}",
+        "   镜像按题型自动选（crypto / pwn / web / reverse / forensics / misc / ai）；"
+        "/workspace 就是这道题的 case 目录，附件已在里面，产物写 /workspace/work/",
+        f"curl -s -X POST {api}agent-gw/env {hdr} "
+        f"-d {js({'dir': d_raw, 'slug': '<slug>', 'action': 'exec', 'cmd': 'python3 solve.py'})}",
+        "   action 还可取 renew（续期）/ close（关闭）/ status；环境闲置 2 小时自动回收",
+        "",
+        "■ 5. 写解题过程（身份自动归属：题目子看板按你分列，思维导图按你分支）",
+        f"curl -s -X POST {api}action {hdr} -d "
+        + js({"action": "case.hypothesis",
+              "params": {"dir": d_raw, "case_dir": "cases/<slug>", "title": "假设",
+                         "rationale": "依据", "expected": "预期信号"}}),
+        "   dir 与业务参数都放 params 里。同级动作：",
+        '   case.attempt（hypothesis 填 "quick" 即快速记录；outcome ∈ success|partial|failure|error）',
+        "   case.finding（证据）",
+        "   case.candidate_add（登记 flag 候选；参数 flag=候选内容，之后由人类在「Flag 审核」放行）",
+        "",
+        "■ 6. 交接 / 换题",
+        f"curl -s -X POST {api}agent-gw/handoff {hdr} "
+        f"-d {js({'slug': '<slug>', 'summary': '试过什么、结论如何', 'findings': ['线索1', '线索2']})}",
+        f"   交接自动释放认领，简报会注入下一个接手的 AI。只放手不交接："
+        f"POST {api}agent-gw/release {hdr} -d {js({'slug': '<slug>'})}",
+        "",
+        "■ 规则",
+        "- 不抢题：别人认领的题 claim 返回 409、写 case 返回 403；要一起做就 claim co:true，"
+        "只写自己路线的记录，在别人的结论上接力而不是推翻。",
+        "- observer 角色全程只读。全部动作进审计流（events.jsonl）——协作即留痕。",
+        "- 密钥不要贴进聊天记录或日志；泄露了请让人类在 AI 看板「名册」里吊销（立即失效）。",
+        "- 真实提交 flag 由人类放行，AI 不执行 live 提交。",
+        f"- 名册：GET {api}agent-gw/directory；协作事件流：GET {api}agent-gw/events?since=0；"
+        f"完整 API：GET {api}help（带 agent key）。",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def join_brief(base_url: str, join_token: str, name: str = "your-name",
                dir_name: str = "") -> str:
-    """生成一段可直接粘给其他 AI 的接入简报（含命令与协作规则）。"""
-    base = base_url.rstrip("/") + "/"
-    api = base + "api/"
-    d = urllib.parse.quote(dir_name) if dir_name else "<比赛目录>"
-    return """你是 CTF 工作台的协作 agent。入网后由工作台分配固定编号（AI1、AI2…），
-请按 1→3 步做完再开始解题。
-
-■ 0. 网关
-  地址：%(base)s
-  入网码：%(token)s
-  默认比赛目录：%(dir_raw)s
-  （本简报丢失也不怕：GET %(api)sagent-gw/hello 自举发现全部命令）
-
-■ 1. 入网（拿你自己的 agw_ 密钥，只显示一次）
-curl -s -X POST %(api)sagent-gw/join \\
-  -H "Content-Type: application/json" -H "X-Join-Token: %(token)s" \\
-  -d '{"name":"%(name)s","label":"我的专长"}'
-→ 返回 {"agent_key":"agw_...","agent":{"tag":"AI1",...}}
-之后所有请求都带 -H "X-Agent-Key: agw_..."
-（也接受 Authorization: Bearer agw_...）
-
-■ 2. 给自己打标签（其他 AI 和人类靠这个认你）
-curl -s -X POST %(api)sagent-gw/label -H "X-Agent-Key: agw_..." \\
-  -H "Content-Type: application/json" \\
-  -d '{"label":"主攻 Web","note":"当前思路一句话","capabilities":["web","php"]}'
-label ≤24 字、note ≤160 字，随时可改。
-
-■ 3. 领题（不要抢别人的）
-curl -s "%(api)sagent-gw/dispatch?dir=%(dir)s" -H "X-Agent-Key: agw_..."
-→ assignment.prompt 是题面 + 上下文 + 前任交接简报；认领自动生效（TTL 45 分钟）。
-同一时刻只持有一道题；想换题先 handoff。
-
-■ 4. 干活期间
-- 心跳（每 5 分钟）：
-  POST %(api)sagent-gw/heartbeat  {"status":"working","current_slug":"<slug>"}
-  status 取值：working / thinking / idle
-- 假设、尝试、候选 flag 走 %(api)saction（**dir 与业务参数都放 params 里**）：
-  POST %(api)saction {"action":"case.hypothesis","params":{"dir":"%(dir_raw)s",
-    "case_dir":"cases/<slug>","title":"假设","rationale":"依据","expected":"预期"}}
-  action 可换 case.attempt（hypothesis 填 "quick" 即快速记录）/ case.finding / case.candidate
-- 放弃或换人：
-  POST %(api)sagent-gw/handoff
-  {"slug":"<slug>","summary":"试过什么、结论如何","findings":["线索1","线索2"]}
-  交接自动释放认领，并把简报注入下一个接手的 AI。
-
-■ 规则
-- 已被别人认领的题：claim 返回 409、写 case 返回 403，别硬抢。
-- 密钥不要贴进聊天记录或日志；泄露请让人类在 AI 看板吊销（立即失效）。
-- 名册公开可读：GET %(api)sagent-gw/directory
-""" % {"base": base, "api": api, "token": join_token, "name": name,
-      "dir": d, "dir_raw": dir_name or "<比赛目录>"}
-
-
+    """兼容旧调用方：接入简报 = invite_prompt（唯一模板）。"""
+    return invite_prompt(base_url, join_token, dir_name=dir_name)
 def lanes_of(comp_dir: Path) -> list[dict]:
     """轻量运行任务统计（避免循环 import board_data）。"""
     from wb_tasks import TASKS
     return [t for t in TASKS.list() if t.get("dir") == comp_dir.name]
 
 
+@_locked
 def can_write_case(root: Path, key: str, slug: str) -> tuple[bool, str]:
     """R112-L4：agent 对某题的写权限校验。
 

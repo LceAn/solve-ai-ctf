@@ -2,14 +2,14 @@
  * 三页签：当前比赛 / 标准环境（L0/L1 池）/ 仓库推送。
  * 后端：/api/env/status · /api/env/build · /api/env/push · /api/env/registry · /api/env/services/down */
 import { $, $$, esc, toast } from "../ui.js";
-import { api } from "../api.js";
+import { api, apiFetch } from "../api.js";
 import { S } from "../state.js";
 
 let ENV_DATA = null, ENV_TAB = localStorage.getItem("wb.etab") || "comp";
 const ENV_SELECTED = new Set();
 
 const doBuild = (payload, label) => async () => {
-  const r = await fetch("/api/env/build", { method: "POST",
+  const r = await apiFetch("/api/env/build", { method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ dir: S.dir, ...payload }) }).then((x) => x.json())
     .catch((e) => ({ ok: false, error: String(e) }));
@@ -19,7 +19,7 @@ const doBuild = (payload, label) => async () => {
 
 /* R154：验证按钮处理（R145/146 结构修复时嵌套定义被误删——点击即 ReferenceError） */
 const doVerify = (slug) => async () => {
-  const r = await fetch("/api/env/verify", { method: "POST",
+  const r = await apiFetch("/api/env/verify", { method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ dir: S.dir, slug }) }).then((x) => x.json())
     .catch((e) => ({ ok: false, error: String(e) }));
@@ -53,6 +53,31 @@ function renderEnvTab() {
   if (ENV_TAB === "registry") return renderRegistry(body);
   if (ENV_TAB === "pool") return renderPool(body, s);
   return renderComp(body, s);
+}
+
+/* Docker 状态：以引擎真实状态为准。没启动时直接说「引擎没运行 + 怎么办」，
+ * 而不是以前那句「✓ 可用」（那只是 docker 命令找得到）。 */
+export function dockerBadge(s) {
+  if (s.docker_ok) {
+    return `Docker <span style="color:var(--green)">✓ 运行中${s.docker_ver ? " · " + esc(s.docker_ver) : ""}</span>`
+      + (s.runtime?.slow ? '<span style="color:var(--yellow)">（响应缓慢，显示缓存数据）</span>' : "");
+  }
+  return `<span style="color:var(--red)">Docker ✗ ${dockerStateLabel(s)}</span>`
+    + `<span class="muted" style="display:block;margin-top:4px;font-size:12px">${esc(s.docker_hint || "请先启动 Docker Desktop 再构建 / 开环境")}</span>`;
+}
+
+export function dockerStateLabel(s) {
+  return { down: "引擎没有在运行", hung: "引擎无响应", nocli: "未安装 docker" }[s.docker_state] || "不可用";
+}
+
+/* 镜像在不在要问引擎才知道：引擎没运行时查到的全是「没有」，不能一律标成
+ * 红色「未构建」（用户会以为镜像丢了去重建）——这时如实写「未知」。 */
+export function imageBadge(s, ok, yes = "✓ 就绪", no = "未构建") {
+  if (!s.docker_ok) {
+    return '<span class="badge" style="--b-c:#fbbf24" title="Docker 引擎没有在运行，暂时查不到镜像">？ 未知</span>';
+  }
+  return ok ? `<span class="badge" style="--b-c:#34d399">${yes}</span>`
+            : `<span class="badge" style="--b-c:#f87171">${no}</span>`;
 }
 
 /* ---- 页签 1：当前比赛 ---- */
@@ -99,7 +124,7 @@ function renderComp(body, s) {
         </div>
       </div>
       <p class="muted" style="margin:6px 0 10px">
-        Docker ${s.docker_ok ? "✓ 可用" : "✗ 不可达"}${s.runtime?.slow ? '<span style="color:var(--yellow)">（响应缓慢，显示缓存数据）</span>' : ""} · L2 比赛层 ${l2}
+        ${dockerBadge(s)} · L2 比赛层 ${l2}
         ${s.problems?.length ? `<br><span style="color:var(--red)">spec 问题：${s.problems.map(esc).join("；")}</span>` : ""}
       </p>
       <div class="panel" style="margin:0 0 10px;background:rgba(79,140,255,.05)">
@@ -134,7 +159,7 @@ function renderComp(body, s) {
   if (selBtn) selBtn.onclick = async () => {
     const slugs = [...ENV_SELECTED];
     if (!slugs.length) return;
-    const r = await fetch("/api/env/build", { method: "POST",
+    const r = await apiFetch("/api/env/build", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir: S.dir, slugs, jobs: Math.min(3, slugs.length) }) })
       .then((x) => x.json()).catch((e) => ({ ok: false, error: String(e) }));
@@ -145,7 +170,7 @@ function renderComp(body, s) {
   $("#envRefresh").onclick = () => renderEnv();
   $$("#envTabBody [data-svcdown]").forEach((b) => b.onclick = async () => {
     const slug = b.dataset.svcdown;
-    const r = await fetch("/api/env/services/down", { method: "POST",
+    const r = await apiFetch("/api/env/services/down", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir: S.dir, slug }) }).then((x) => x.json())
       .catch((e) => ({ ok: false, error: String(e) }));
@@ -159,7 +184,7 @@ function renderPool(body, s) {
   const rows = Object.entries(s.l1 || {}).map(([cat, v]) => `
     <tr>
       <td class="mono">${esc(v.image)}</td>
-      <td>${v.ok ? `<span class="badge" style="--b-c:#34d399">✓ 就绪</span>` : `<span class="badge" style="--b-c:#f87171">未构建</span>`}</td>
+      <td>${imageBadge(s, v.ok)}</td>
       <td class="muted">${esc(v.size || "—")}${v.created ? " · " + esc(v.created) : ""}</td>
       <td><button class="small" data-envrebuild="${esc(cat)}" title="强制重建该题型层（继承最新 L0）">${v.ok ? "重建" : "构建"}</button></td>
     </tr>`).join("");
@@ -219,14 +244,14 @@ async function renderRegistry(body) {
       <div id="pushHistory" class="muted" style="margin-top:10px">历史加载中…</div>
     </div>`;
   $("#registrySave").onclick = async () => {
-    const r = await fetch("/api/env/registry", { method: "POST",
+    const r = await apiFetch("/api/env/registry", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ registry: $("#registryInput").value }) }).then((x) => x.json());
     if (r.ok) { toast("仓库地址已保存 ✓"); renderRegistry(body); }
     else toast(r.error || "保存失败", true);
   };
   const doPush = (payload, label) => async () => {
-    const r = await fetch("/api/env/push", { method: "POST",
+    const r = await apiFetch("/api/env/push", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir: S.dir, ...payload }) }).then((x) => x.json())
       .catch((e) => ({ ok: false, error: String(e) }));

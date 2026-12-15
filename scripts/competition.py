@@ -182,7 +182,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     append_event(args.comp_dir, "competition_initialized", {"name": args.name})
     init_env_skeleton(args.comp_dir, args.name)
     readme = args.comp_dir / "README.md"
-    readme.write_text(
+    if not readme.exists():
+        # 把已有目录纳入比赛（--force / 文件夹导入）时，不能覆盖别人已经写好的 README
+        readme.write_text(
         "# {name}\n\n"
         "## 目录\n\n"
         "- `competition.json` 比赛状态与平台适配器配置（机器可读，唯一真源）\n"

@@ -7,10 +7,12 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -76,6 +78,11 @@ class Handler(RoutesMixin, BaseHTTPRequestHandler):
                          "frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        # 会话滑动续期：RoutesMixin._slide_session 判定需要换发时，随任意响应下发
+        slide = getattr(self, "_slide_cookie", None)
+        if slide:
+            self._slide_cookie = None
+            self.send_header("Set-Cookie", slide)
 
     def _send(self, status: int, body: bytes, ctype: str = "application/json; charset=utf-8"):
         try:
@@ -111,9 +118,11 @@ class Handler(RoutesMixin, BaseHTTPRequestHandler):
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
                  ".png": "image/png", ".ico": "image/x-icon"}.get(target.suffix.lower(),
                                                                   "application/octet-stream")
-        # R94：ETag/304——mtime+size 弱校验，模块文件重复加载零字节传输
+        # R94：ETag/304——mtime+size 弱校验，模块文件重复加载零字节传输。
+        # mtime 取纳秒：整秒 + 同长度时（升级/回滚在同一秒内改写小文件）浏览器会拿着
+        # 旧模块得到 304，新旧 ES 模块混在一张依赖图里 → app.js 静默不执行
         st = target.stat()
-        etag = f'W/"{int(st.st_mtime)}-{st.st_size}"'
+        etag = f'W/"{st.st_mtime_ns}-{st.st_size}"'
         if self.headers.get("If-None-Match") == etag:
             self.send_response(304)
             self.send_header("ETag", etag)
@@ -158,22 +167,24 @@ def _log_rotate_loop() -> None:
 
 
 def watchdog_loop() -> None:
-    """沙箱任务超时看门狗（BTFly 没有的部分）。"""
+    """沙箱任务超时看门狗（BTFly 没有的部分）+ 题目环境 TTL 回收。
+
+    R192 的 TTL 回收原先写在 while True 之后——永不执行的死代码，过期容器从未被
+    自动回收（只能等人工 close）。并入同一循环。
+    """
     while True:
         time.sleep(30)
         try:
             TASKS.enforce_timeouts(sandbox_config()["timeout_min"])
         except Exception:  # noqa: BLE001
             pass
-
-    # R192：题目环境 TTL 回收
-    try:
-        import wb_env as _we
-        dead = _we.reap_expired(_core.ROOT)
-        if dead:
-            print(f"[env] TTL 回收: {dead}", file=sys.stderr)
-    except Exception:  # noqa: BLE001
-        pass
+        try:
+            import wb_env as _we
+            dead = _we.reap_expired(_core.ROOT)
+            if dead:
+                print(f"[env] TTL 回收: {dead}", file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
 
 def _lan_token(root: Path) -> str:
     """共享模式的常驻管理员令牌：重启不换，浏览器只需粘贴一次。
@@ -221,8 +232,8 @@ def switch_share_mode(enabled: bool) -> dict:
     _core.RUNTIME["exposed"] = bool(enabled)
     lan = list(_core.local_urls(port)) if enabled else []
     _core.RUNTIME["lan_urls"] = lan
-    _core.RUNTIME["base_url"] = _core.preferred_url(
-        lan, f"http://127.0.0.1:{port}/")
+    _core.RUNTIME["base_url"] = _core.effective_base_url(
+        lan, _core.ROOT, f"http://127.0.0.1:{port}/")   # 尊重用户选定的网卡（lan-url.txt）
     try:  # Origin 白名单覆盖全部本机地址，绑定变化后缓存必须失效
         import wb_routes as _wr
         _wr._LOCAL_ORIGINS_CACHE.clear()
@@ -235,6 +246,49 @@ def switch_share_mode(enabled: bool) -> dict:
           + (f" · {fallback_err}" if fallback_err else ""), flush=True)
     return {"ok": not fallback_err, "exposed": bool(enabled),
             "urls": lan or [f"http://127.0.0.1:{port}/"], "error": fallback_err}
+
+
+def _migrate_legacy_data_dir() -> None:
+    """把旧位置（solve-ai-ctf/workbench-data/）的缓存搬到统一数据目录。
+
+    工作区布局下数据根在仓库上一级；env_builder / kb_search 曾各自把文件写在仓库内，
+    换目录后 docker-prefix.json 冷缓存丢失意味着再付一次 60–150s 的 WSL 冷探测。
+    只在目标不存在时复制，不删旧文件。
+    """
+    legacy = Path(__file__).resolve().parent.parent / "workbench-data"
+    target = _core.data_dir()
+    if legacy.resolve() == target.resolve():
+        return
+    try:
+        for name in ("docker-prefix.json", "registry.json"):
+            src, dst = legacy / name, target / name
+            if src.is_file() and not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                print(f"[data] 已迁移 {name} → {dst}", flush=True)
+    except OSError as exc:
+        print(f"[data] 迁移旧数据目录失败（不影响使用）：{exc}", file=sys.stderr)
+
+
+def _existing_instance(port: int) -> dict:
+    """探测端口上是否已有工作台在跑。
+
+    Windows 上 SO_REUSEADDR 允许重复绑定同一端口——双击两次启动脚本会叠出多个
+    server 进程，请求被随机分给旧进程，表现为「改了没生效 / no such route」。
+    用零认证发现端点认人：是工作台就返回其自述，不是则返回占用标记。
+    """
+    # 显式禁用代理：系统代理（Clash 等）可能把 127.0.0.1 也转发出去，探测就不准了
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/api/agent-gw/hello", timeout=1.5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("server") == "ctf-workbench":
+            return {"workbench": True, "data": data}
+        return {"workbench": False}
+    except urllib.error.HTTPError:
+        return {"workbench": False}
+    except (urllib.error.URLError, OSError, ValueError):
+        return {}   # 连接被拒 = 端口空闲
 
 
 def main() -> int:
@@ -253,9 +307,28 @@ def main() -> int:
                              "例：'python solver.py --prompt {prompt_file}'")
     parser.add_argument("--allow-insecure", action="store_true",
                         help="非回环绑定且未配置令牌时，显式豁免强制鉴权（N-03，危险）")
+    parser.add_argument("--no-local-admin", action="store_true",
+                        help="共享模式下关闭「服务器本机免令牌登录」（默认开启：回环连接即管理员）")
     parser.add_argument("--verbose", action="store_true", help="打印请求日志到 stderr（token 自动脱敏）")
     parser.add_argument("--open", action="store_true", help="启动后打开浏览器")
     args = parser.parse_args()
+
+    # 单实例守卫：端口上已有工作台就不再叠一个（见 _existing_instance）
+    existing = _existing_instance(args.port)
+    if existing.get("workbench"):
+        url = f"http://127.0.0.1:{args.port}/"
+        print(f"工作台已在运行：{url}（本次不再启动第二个——多个进程叠占同一端口会让"
+              f"请求落到旧进程，表现为「改了没生效」）。", flush=True)
+        print("要重启：先关掉原来的启动窗口（或结束 python 进程）再启动。", flush=True)
+        if args.open:
+            webbrowser.open(url)
+        return 0
+    if existing == {"workbench": False}:
+        print(f"✗ 端口 {args.port} 已被其他程序占用（不是工作台）。"
+              f"换端口：--port 8788，或查明占用：netstat -ano | findstr :{args.port}",
+              file=sys.stderr, flush=True)
+        return 2
+
     if args.lan:
         args.host = "0.0.0.0"
         if not args.token:
@@ -273,8 +346,12 @@ def main() -> int:
         print(f"✗ 拒绝启动：{reason}", file=sys.stderr)
         return 2
     _core.RUNTIME["verbose"] = args.verbose
+    _core.RUNTIME["no_local_admin"] = bool(args.no_local_admin)
     _core._default_competition = args.competition
     TASKS.agent_cmd = args.agent_cmd
+    # 子进程（env_builder / kb_search / inbox_import…）与本进程共用同一数据目录
+    os.environ.setdefault("WB_DATA_DIR", str(_core.data_dir()))
+    _migrate_legacy_data_dir()
 
     ThreadingHTTPServer.request_queue_size = 16
     server = ThreadingHTTPServer((args.host, args.port), Handler)
@@ -290,8 +367,8 @@ def main() -> int:
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '::', '') else args.host}:{args.port}/"
     exposed = args.host in ("0.0.0.0", "::", "")
     lan_urls = list(_core.local_urls(args.port)) if exposed else []
-    # 其他 AI 该用哪个地址接进来：优先第一条非回环地址（局域网/Tailscale）
-    base_url = _core.preferred_url(lan_urls, url)
+    # 其他 AI 该用哪个地址接进来：用户选定的网卡 > 局域网优先排序（非回环）
+    base_url = _core.effective_base_url(lan_urls, _core.ROOT, url)
     _core.RUNTIME["lan_urls"] = lan_urls
     _core.RUNTIME["base_url"] = base_url
     join_token = wb_gateway.read_join_token(_core.ROOT) if exposed else ""

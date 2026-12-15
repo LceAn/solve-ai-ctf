@@ -45,6 +45,26 @@ API_VERSION = "ctfbox/v1"
 BUILT_SCHEMA = 1
 HERE = Path(__file__).resolve().parent
 DOCKER_DIR = HERE / "docker"
+
+
+def data_dir() -> Path:
+    """运行态数据目录 workbench-data/——与 wb_core.ROOT 同源。
+
+    此前本模块写死 HERE.parent / "workbench-data"（仓库内），而 wb_* 模块用
+    ROOT / "workbench-data"（工作区布局下是仓库上一级）：网页保存的 registry.json
+    与 `env_builder.py push` 读到的不是同一份。作为模块被 server 导入或作为 CLI
+    从 workbench/ 目录启动时都能 import wb_core；否则回退仓库内路径。
+    环境变量 WB_DATA_DIR 优先（server 起 CLI 子进程时也靠它对齐）。
+    """
+    env = os.environ.get("WB_DATA_DIR")
+    if env:
+        return Path(env)
+    try:
+        import wb_core
+        return wb_core.ROOT / "workbench-data"
+    except Exception:  # noqa: BLE001
+        return HERE.parent / "workbench-data"
+
 L0_TAG = "ctfbox-base:0.1.0"
 # 与 server.py SANDBOX_DEFAULTS.images 保持一致的题型层 tag（版本随 docker/README 演进）
 CATEGORY_IMAGES = {
@@ -776,7 +796,7 @@ _DOCKER_PREFIX: list[str] | None = None
 _DOCKER_PROBED = False
 _PREFIX_LAST_FAIL = 0.0  # R100：探测失败负缓存——60s 内不重探，请求即时降级不挂线程
 _PREFIX_LOCK = threading.Lock()
-_PREFIX_CACHE_FILE = HERE.parent / "workbench-data" / "docker-prefix.json"
+_PREFIX_CACHE_FILE = data_dir() / "docker-prefix.json"
 
 
 def _prefix_cache_load(max_age: float = 3600.0) -> list[str] | None:
@@ -946,6 +966,64 @@ def docker_path(p) -> str:
 
 def docker_available() -> bool:
     return docker_prefix() is not None
+
+
+# 引擎真实状态：docker_prefix() 只回答「docker 命令找得到吗」，Docker Desktop 没启动时
+# 它照样非空——环境页曾因此显示「Docker ✓ 可用」，开环境才报一句难懂的错误。
+_ENGINE_CACHE: dict = {"at": 0.0, "data": None}
+_ENGINE_LOCK = threading.Lock()
+_ENGINE_TTL = 15.0
+_ENGINE_HINT = ("请先启动 Docker Desktop（等托盘图标变绿）再试；若 docker 只装在 WSL 里："
+                "wsl -d docker-desktop 或 sudo systemctl start docker")
+
+
+def docker_engine_state(max_age: float = _ENGINE_TTL) -> dict:
+    """{"state": up|down|hung|nocli, "ok": bool, "ver": str, "detail": str, "hint": str}。
+
+    短超时 8s；结果缓存 15s——页面轮询不会把线程堆在 docker 命令上。
+    """
+    now = time.time()
+    with _ENGINE_LOCK:
+        hit = _ENGINE_CACHE["data"]
+        if hit and now - _ENGINE_CACHE["at"] < max_age:
+            return dict(hit)
+    prefix = docker_prefix()
+    if not prefix:
+        data = {"state": "nocli", "ok": False, "ver": "",
+                "detail": "未找到 docker 命令（未安装，或不在 PATH 里）",
+                "hint": "安装 Docker Desktop：https://www.docker.com/products/docker-desktop/"}
+    else:
+        try:
+            r = subprocess.run([*prefix, "version", "--format", "{{.Server.Version}}"],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=8)
+            if r.returncode == 0 and (r.stdout or "").strip():
+                data = {"state": "up", "ok": True, "ver": r.stdout.strip(),
+                        "detail": "", "hint": ""}
+            else:
+                lines = (r.stderr or r.stdout or "").strip().splitlines()
+                data = {"state": "down", "ok": False, "ver": "",
+                        "detail": (lines[0] if lines else "docker version 返回非 0")[:240],
+                        "hint": _ENGINE_HINT}
+        except subprocess.TimeoutExpired:
+            data = {"state": "hung", "ok": False, "ver": "",
+                    "detail": "docker version 8 秒无响应（引擎正在启动，或卡死了）",
+                    "hint": "稍等片刻再试；长时间无响应请重启 Docker Desktop"}
+        except Exception as exc:  # noqa: BLE001
+            data = {"state": "down", "ok": False, "ver": "", "detail": repr(exc)[:240],
+                    "hint": _ENGINE_HINT}
+    with _ENGINE_LOCK:
+        _ENGINE_CACHE.update(at=time.time(), data=data)
+    return dict(data)
+
+
+def docker_engine_hint() -> str:
+    """引擎不可用时的一句话说明（可用时返回空串）——给各处错误提示统一措辞。"""
+    st = docker_engine_state()
+    if st["ok"]:
+        return ""
+    return {"down": "Docker 引擎没有在运行", "hung": "Docker 引擎无响应",
+            "nocli": "未安装 docker"}.get(st["state"], "Docker 不可用") + "：" + st["hint"]
 
 
 # ================================================================ R175 断路器
@@ -1306,7 +1384,7 @@ def docker_runtime() -> dict:
     prefix = docker_prefix()
     if not prefix:
         return {"containers": [], "disk": {}}
-    if _breaker_open():
+    if _breaker_open() or not docker_gate():
         if hit:
             stale = dict(hit[1])
             stale["slow"] = True
@@ -1320,7 +1398,9 @@ def docker_runtime() -> dict:
                            errors="replace", timeout=30)
         for line in (r.stdout or "").splitlines():
             parts = line.split("	")
-            if len(parts) == 3 and (parts[0].startswith("ctfwb-") or parts[1].startswith("ctf-")):
+            # 本工具的三类容器：沙箱任务 ctfwb-* / 题目服务（ctf-* 镜像）/ 题目环境 ctfenv-*
+            if len(parts) == 3 and (parts[0].startswith("ctfwb-") or parts[0].startswith("ctfenv-")
+                                    or parts[1].startswith("ctf-")):
                 out["containers"].append({"name": parts[0], "image": parts[1],
                                           "status": parts[2]})
     except Exception as exc:  # noqa: BLE001
@@ -1392,7 +1472,10 @@ def status_data(comp_dir: Path) -> dict:
                           and rec["spec_hash"] != spec_hash(merged)),
         })
     comp_rec = built.get("comp") or {}
-    docker_ok = docker_available()
+    # 以引擎真实状态为准：docker_available() 只说明「命令找得到」，Desktop 没启动时
+    # 环境页照样写着「Docker ✓ 可用」，点了构建才报错
+    engine = docker_engine_state()
+    docker_ok = bool(engine["ok"])
     meta = docker_images_meta() if docker_ok else {}
     l1 = {cat: {"image": img, "ok": docker_image_exists(img) if docker_ok else False,
                 "size": (meta.get(img) or {}).get("size", ""),
@@ -1406,6 +1489,9 @@ def status_data(comp_dir: Path) -> dict:
         "parser": specs["parser"],
         "problems": specs["problems"],
         "docker_ok": docker_ok,
+        "docker_state": engine["state"],
+        "docker_hint": "" if docker_ok else engine["hint"],
+        "docker_detail": engine["detail"],
         "l0": {"image": L0_TAG, "ok": docker_image_exists(L0_TAG) if docker_ok else False},
         "l1": l1,
         "l2": {**comp_rec, "tag_hint": comp_image_tag(comp_name, spec_hash(specs["comp"]))}
@@ -1501,7 +1587,7 @@ def verify_image(image: str, category: str, extra_probes: list[str] | None = Non
 
 def registry_config() -> str:
     """仓库地址（workbench-data/registry.json {"registry": "..."}）。"""
-    path = HERE.parent / "workbench-data" / "registry.json"
+    path = data_dir() / "registry.json"
     try:
         return str((json.loads(path.read_text(encoding="utf-8")) or {}).get("registry") or "")
     except Exception:  # noqa: BLE001

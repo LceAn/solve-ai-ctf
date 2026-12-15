@@ -89,23 +89,44 @@ def act_challenge_register(params: dict) -> dict:
 
 @action("competition.init")
 def act_competition_init(params: dict) -> dict:
-    """R43-F1：从工作台直接新建比赛（目录名限定安全字符）。"""
-    import re as _re
-    # 未知参数直接报错：此前误传 dir 会被静默忽略、改用 name 生成目录名
-    unknown = set(params) - {"name", "dir_name", "scope"}
+    """R43-F1：从工作台直接新建比赛；adopt=True 把已有目录纳入为比赛。
+
+    目录名默认取比赛名本身：允许中文与空格（与既有 比赛/2608 ISG、比赛/BUUCTF 练习场
+    一致），只挡路径分隔符等危险字符。此前限定 [A-Za-z0-9_-]，纯中文比赛名一律落成
+    new-ctf、带空格的名字直接报错。结果回带 dir，前端不必再从 stdout 里截路径
+    （Windows 路径是反斜杠，原来截出来的是整条路径）。
+
+    adopt：目录已存在但没有 competition.json（历史归档 / 用户在文件管理器里手建的
+    一级目录）→ 补初始化，并把 cases/ 下游离的 case 登记进比赛（competition.py sync）。
+    已有 competition.json 的目录一律拒绝，绝不覆盖。
+    """
+    adopt = bool(params.get("adopt"))
+    allowed = {"name", "dir_name", "scope", "adopt"}
+    unknown = set(params) - allowed
     if unknown:
-        raise ValueError(f"未知参数：{', '.join(sorted(unknown))}（可用：name / dir_name / scope）")
+        raise ValueError(f"未知参数：{', '.join(sorted(unknown))}（可用：name / dir_name / scope / adopt）")
     name = _require(params, "name")
-    dir_name = str(params.get("dir_name") or "").strip() or _re.sub(
-        r"[^A-Za-z0-9_-]+", "-", name.strip()).strip("-")[:40] or "new-ctf"
-    if not _re.fullmatch(r"[A-Za-z0-9_-]{1,64}", dir_name) or ".." in dir_name:
-        raise ValueError(f"目录名不合法：{dir_name}")
+    dir_name = str(params.get("dir_name") or "").strip() or _core.safe_dir_name(name) or "new-ctf"
+    _core.check_dir_name(dir_name)
     comp_dir = _core.COMPETITIONS_DIR / dir_name
     if comp_dir.exists():
-        raise ValueError(f"比赛目录已存在：{dir_name}")
+        if not adopt:
+            raise ValueError(f"比赛目录已存在：{dir_name}")
+        if (comp_dir / "competition.json").exists():
+            raise ValueError(f"比赛目录已存在且已初始化：{dir_name}")
     argv = [_core.SCRIPTS_DIR / "competition.py", "init", comp_dir, "--name", name]
+    if adopt and comp_dir.exists():
+        argv.append("--force")   # 仅表示「目录已存在也继续」；README 不会被覆盖
     _optional(params, "scope", "--scope", argv)
-    return run_script(argv)
+    result = run_script(argv)
+    if result.get("exit") == 0:
+        result["dir"] = dir_name
+        if adopt and (comp_dir / "cases").is_dir():
+            sync = run_script([_core.SCRIPTS_DIR / "competition.py", "sync", comp_dir])
+            result["synced"] = sync.get("exit") == 0
+            if sync.get("stdout"):
+                result["sync_stdout"] = sync["stdout"][-400:]
+    return result
 
 
 @action("competition.set_docs")
@@ -222,7 +243,6 @@ def act_team_list(params: dict) -> dict:
 def act_docs_write(params: dict) -> dict:
     """R68-DOC1：新建/覆盖比赛级 docs/<name>.md（文件名白名单，路径锁定 docs/ 内）。"""
     import re as _re
-    import pathlib as _pl
     name = _require(params, "name")
     if not _re.fullmatch(r"[A-Za-z0-9_一-鿿-]{1,64}\.md", name):
         raise ValueError("文件名不合法（仅字母/数字/中文/下划线/连字符 + .md）")
@@ -230,8 +250,7 @@ def act_docs_write(params: dict) -> dict:
     docs_dir = comp / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
     target = docs_dir / name
-    resolved = target.resolve()
-    if not str(resolved).startswith(str(docs_dir.resolve())):
+    if not _core.within(docs_dir, target):
         raise ValueError("路径逃逸")
     content = str(params.get("content") or "")
     if len(content) > 256 * 1024:
@@ -425,14 +444,28 @@ def act_candidate_add(params: dict) -> dict:
                   "source": str(params.get("source") or "manual"),
                   "note": str(params.get("note") or ""), "agent": str(params.get("agent") or "")})
     import datetime as _dt
+    now = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    # 事件 ID 取现有最大号 +1（此前用 len+1：有过删除/缺号就会生成重复 ID）
+    nums = [int(str(e.get("id", ""))[2:]) for e in case_data.get("events", [])
+            if str(e.get("id", "")).startswith("EV") and str(e.get("id", ""))[2:].isdigit()]
     case_data.setdefault("events", []).append({
-        "id": f"EV{len(case_data.get('events', [])) + 1:04d}",
-        "time": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "id": f"EV{max(nums, default=0) + 1:04d}",
+        "time": now,
         "kind": "candidate_added",
         "detail": {"candidate_id": cid, "source": params.get("source") or "manual"}})
-    case_data["updated_at"] = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    if case_data.get("status") in ("new", "triaged", "in_progress"):
+        case_data["status"] = "candidate_found"   # 与 case_manager candidate 的状态推进保持一致
+    case_data["updated_at"] = now
     (case / "case.json").write_text(_json.dumps(case_data, ensure_ascii=False, indent=1),
                                     encoding="utf-8")
+    # 同步写比赛级事件流：SSE / AI 看板 / 时间线靠它刷新（此前只写 case 内事件，
+    # 别的 AI 登记了候选 flag，人的页面上要等下一次轮询才看得到）
+    try:
+        import competition as _cp
+        _cp.append_event(comp, "candidate_added", {"slug": case.name, "candidate_id": cid,
+                                                   "agent": params.get("agent") or ""})
+    except Exception:  # noqa: BLE001  比赛级事件失败不影响登记本身
+        pass
     return {"exit": 0, "stdout": cid, "stderr": "", "candidate_id": cid}
 
 
@@ -545,8 +578,9 @@ def act_selftest(params: dict) -> dict:
 
     state = _SELFTEST
     proc = state.get("proc")
+    # exit=0 不能省：/api/action 入口会用 result["exit"] == 0 重算 ok，缺了就恒为 false
     if proc is not None and proc.poll() is None:
-        return {"ok": True, "started": True, "running": True, "already": True,
+        return {"ok": True, "exit": 0, "started": True, "running": True, "already": True,
                 "elapsed": round(time.time() - state["started"], 1)}
     _HEALTH_CACHE["at"] = 0.0
     log_path = _core.ROOT / "workbench-data" / "selftest.log"
@@ -558,7 +592,7 @@ def act_selftest(params: dict) -> dict:
     )
     state.update({"proc": proc, "started": time.time(), "log": handle, "path": log_path,
                   "code": None})
-    return {"ok": True, "started": True, "running": True, "already": False}
+    return {"ok": True, "exit": 0, "started": True, "running": True, "already": False}
 
 
 def selftest_status() -> dict:

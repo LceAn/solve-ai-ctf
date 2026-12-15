@@ -22,7 +22,10 @@ python solve-ai-ctf/workbench/server.py --host 0.0.0.0 --token <自定义口令>
 ```
 
 - `--host 0.0.0.0` 时启动横幅**自动列出所有网卡地址**（局域网 192.168.x、Tailscale/WSL 虚拟网卡等），其它机器的 Agent/浏览器直接访问对应地址。
-- `--token`（或环境变量 `WB_TOKEN`）开启令牌鉴权：所有 `/api` 请求需带 `Authorization: Bearer <token>`（或 `?token=`）；浏览器首次打开会弹窗输入一次（存 localStorage）。
+- `--token`（或环境变量 `WB_TOKEN`）开启令牌鉴权：只读接口免登录（队员浏览模式，数据照常看），
+  写操作需要管理员会话。**在跑 server 的那台机器上打开页面会自动登录**（`POST /api/auth/local`，只认回环连接；
+  `--no-local-admin` 可关闭）；其他设备在「AI 看板 → 接入」里粘贴一次令牌，换成 HttpOnly cookie，
+  随用随自动续期——不会再隔 15 分钟集体失效，也不会反复弹窗要口令。
 - **多 Agent 协作入口**：`GET /api/help` 返回完整 API 清单与建议协作流程（取提示词 → 登记 attempt/假设 → candidate 推进 → dry-run 由人工放行）。写操作全部经脚本层校验，多 Agent 并发也不绕过审计。
 - ⚠ 不设令牌对局域网开放时，同网段可读取全部比赛数据（submit.live 仍需 confirm），启动日志会显著警告。
 

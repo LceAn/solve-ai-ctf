@@ -1,7 +1,7 @@
 /* ---------------- ⑧ 比赛动作 ---------------- */
 import { S } from "../state.js";
 import { $, $$, esc, toast } from "../ui.js";
-import { authHeaders, api, post } from "../api.js";
+import { authHeaders, api, post, apiFetch } from "../api.js";
 import { TaskUI } from "./tasks.js";
 import { doAction, loadCompetition, setTab } from "../app.js";
 
@@ -61,7 +61,7 @@ export function bindDocsPath() {
 
 export function bindAgentButtons() {
   const startAgent = (kind, label, extra) => async () => {
-    const r = await fetch("/api/agent/start", { method: "POST",
+    const r = await apiFetch("/api/agent/start", { method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ dir: S.dir, kind, ...(extra || {}) }) }).then((x) => x.json()).catch((e) => ({ ok: false, error: String(e) }));
     if (r.ok) {

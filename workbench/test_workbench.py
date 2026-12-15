@@ -318,14 +318,37 @@ def main() -> int:
         # 5) R154：前端 no-undef 门——env.js 曾因结构修复丢函数（node --check 可过、
         #    运行时点击才 ReferenceError）。本地有 node_modules 时跑 CI 同款
         #    errors-only eslint；无 node 环境则跳过（CI lint 步骤兜底）。
-        if shutil.which("npx") and (HERE / "node_modules" / ".bin").exists():
-            r = subprocess.run(["npx", "eslint", "static/"], cwd=HERE,
-                               capture_output=True, text=True,
-                               shell=(os.name == "nt"))
-            check("eslint static 0 errors (R154)", r.returncode == 0,
-                  (r.stdout or r.stderr or "").strip()[-400:])
+        # 直接 node 跑本地 eslint：`npx eslint` 在本地 bin 缺失/版本漂移时会联网下载
+        # 最新 eslint（npx canceled due to missing packages...）并挂到超时——曾让整套
+        # 回归卡死在 21 条断言后，"346 全过" 在本机根本跑不完。
+        _eslint_bin = HERE / "node_modules" / "eslint" / "bin" / "eslint.js"
+        if shutil.which("node") and _eslint_bin.is_file():
+            try:
+                r = subprocess.run(["node", str(_eslint_bin), "static/"], cwd=HERE,
+                                   capture_output=True, text=True, timeout=120)
+                lint_ok = r.returncode == 0
+                lint_detail = (r.stdout or r.stderr or "").strip()[-400:]
+            except subprocess.TimeoutExpired:
+                lint_ok, lint_detail = False, "eslint 120s 未结束"
+            check("eslint static 0 errors (R154)", lint_ok, lint_detail)
         else:
             print("  skip  eslint static（无 node_modules，CI lint 步骤兜底）")
+
+        # 5b) R209：前端 Node 侧单测（vm 沙箱里跑渲染/看门狗，毫秒级）——
+        #     与 eslint 同一入口，免得 test_*.mjs 只能靠人记得手动跑
+        mjs = sorted(str(p.relative_to(HERE)) for p in HERE.glob("test_*.mjs"))
+        if shutil.which("node") and mjs:
+            try:
+                r = subprocess.run(["node", "--test", *mjs], cwd=HERE,
+                                   capture_output=True, text=True, timeout=120)
+                out = (r.stdout or "") + (r.stderr or "")
+                msum = re.search(r"pass (\d+)", out)
+                check(f"node --test frontend suites (R209, {len(mjs)} files, pass {msum.group(1) if msum else '?'})",
+                      r.returncode == 0, out.strip()[-400:])
+            except subprocess.TimeoutExpired:
+                check("node --test frontend suites (R209)", False, "120s 未结束")
+        else:
+            print("  skip  node --test（无 node）")
 
         # 6) R154：docker prefix 陈值即用（stale-while-revalidate）——TTL 过期后
         #    首个请求不再陪跑 60-150s WSL 冷探测（env/status 曾实测 97.8s 挂起）
@@ -1843,6 +1866,17 @@ def main() -> int:
               f"sections={len(secs)} has_log={has_log}")
         check("about build info (R204)", isinstance(r.get("build"), dict),
               str(r.get("build"))[:120])
+        # R209：版本号来源统一——有 tag 用 tag，没有则回落 CHANGELOG 最新版本段（与启动横幅同源）
+        import wb_banner as _wb
+        import wb_core as _wc
+        _cl_ver, _pending = _wc.changelog_version()
+        _no_tag = not (r.get("build") or {}).get("tag")
+        check("R209 version falls back to CHANGELOG when there is no git tag",
+              bool(_cl_ver)
+              and (not _no_tag or r.get("version") in (_cl_ver, _cl_ver + "+dev"))
+              and _wb._version() == _cl_ver + ("+dev" if _pending else ""),
+              f"about={r.get('version')} changelog={_cl_ver} pending={_pending} "
+              f"tag={(r.get('build') or {}).get('tag')} banner={_wb._version()!r}")
         stats = r.get("stats") or {}
         check("about stats reuse health (R204)",
               {"online", "total", "competitions", "challenges"} <= set(stats)
@@ -1916,6 +1950,413 @@ def main() -> int:
         check("R195 index open", st == 200)
         sys.modules["wb_core"].RUNTIME["auth_token"] = ""
 
+        print("== R209：共享模式鉴权与安全收口 ==")
+        _rc = sys.modules["wb_core"]
+        _rc.RUNTIME["auth_token"] = "test-lan-token"
+        _rc.RUNTIME["no_local_admin"] = False
+        # 1) 空/未知 dir 不再回退到进程工作目录（此前共享模式下不登录即可读任意文本文件）
+        for path in ("/api/file?dir=&path=workbench-data/lan-token.txt", "/api/tree?dir=",
+                     "/api/events?dir=", "/api/case?dir=&case_dir=x",
+                     "/api/file?dir=nope&path=x", "/api/submissions?dir=",
+                     "/api/file?dir=&path=x&download=1"):
+            st, r = http_get(port, path)
+            check(f"R209 empty/unknown dir rejected {path.split('?')[0]}",
+                  st == 404, f"{st} {str(r)[:80]}")
+        # 2) 管理端点无凭证回 401（前端只对 401 自动续期；以前回 403，会话一过期 AI 看板就卡死）
+        st, r = http_get(port, "/api/agent-gw/join-info")
+        check("R209 join-info no-cred is 401", st == 401 and r.get("code") == "E_AUTH_REQUIRED",
+              f"{st} {str(r)[:80]}")
+        st, r = http_get(port, "/api/agent-gw/invite?dir=wbtest")
+        check("R209 GET invite no-cred is 401", st == 401, f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/agent-gw/invite", {})
+        check("R209 POST invite no-cred is 401 (was an unauthenticated join-token leak)",
+              st == 401, f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/competition/scan-folder", {"name": "wbtest"})
+        check("R209 scan-folder no-cred is 401", st == 401 and r.get("code") == "E_AUTH_REQUIRED",
+              f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/share", {"enabled": False})
+        check("R209 share toggle no-cred is 401", st == 401 and r.get("code") == "E_AUTH_REQUIRED",
+              f"{st} {str(r)[:80]}")
+        # 3) 本机免密登录：回环连接即可签发管理员会话
+        st, r = http_post_json(port, "/api/auth/local", {})
+        sess = r.get("session", "") if isinstance(r, dict) else ""
+        check("R209 local login issues admin session",
+              st == 200 and sess.startswith("eyJ") and r.get("local") is True, f"{st} {str(r)[:80]}")
+        auth = {"Authorization": "Bearer " + sess}
+        st, r = http_get(port, "/api/agent-gw/join-info", headers=auth)
+        check("R209 join-info works with local session", st == 200 and "join_token" in r,
+              f"{st} {str(r)[:80]}")
+        # 浏览器跨站请求不能借本机免密登录（CSRF）
+        st, r = http_post_json(port, "/api/auth/local", {}, headers={"Origin": "https://evil.example"})
+        check("R209 local login rejects cross-site Origin",
+              st == 403 and r.get("code") == "E_BAD_ORIGIN", f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/share/base-url", {"url": "http://127.0.0.1:8787/"},
+                               headers={**auth, "Origin": f"http://127.0.0.1:{port}"})
+        check("R209 same-origin POST (Origin host == Host) passes origin check",
+              st == 400 and r.get("code") == "E_BAD_URL", f"{st} {str(r)[:80]}")  # 过了来源与管理员校验，卡在地址合法性
+        st, r = http_post_json(port, "/api/share/base-url", {"url": "http://127.0.0.1:8787/"},
+                               headers={**auth, "Origin": "https://evil.example"})
+        check("R209 cross-origin POST rejected", st == 403 and r.get("code") == "E_BAD_ORIGIN",
+              f"{st} {str(r)[:80]}")
+        # 4) --no-local-admin 可关闭本机免密
+        _rc.RUNTIME["no_local_admin"] = True
+        st, r = http_post_json(port, "/api/auth/local", {})
+        check("R209 --no-local-admin disables local login",
+              st == 403 and r.get("code") == "E_LOCAL_ADMIN_OFF", f"{st} {str(r)[:80]}")
+        _rc.RUNTIME["no_local_admin"] = False
+        # 5) 会话滑动续期：剩余不足一半时随响应换发新 cookie
+        import wb_routes as _wr
+        _old_ttl = _wr._SESSION_TTL
+        _wr._SESSION_TTL = 20
+        st, r = http_post_json(port, "/api/auth/local", {})
+        s2 = r.get("session", "")
+        _wr._SESSION_TTL = 60          # 签发时 TTL 20s，现在按 60s 判定 → 剩余不足一半
+        _req = urllib.request.Request(f"http://127.0.0.1:{port}/api/competitions",
+                                      headers={"Cookie": "wb_session=" + s2})   # 滑动续期看的是 cookie
+        with urllib.request.urlopen(_req, timeout=15) as _resp:
+            _setc = _resp.headers.get("Set-Cookie", "")
+        _wr._SESSION_TTL = _old_ttl
+        check("R209 sliding renewal re-issues session cookie",
+              "wb_session=" in _setc and s2 not in _setc, _setc[:80])
+        st, r = http_get(port, "/api/agent-gw/join-info", headers=auth)
+        check("R209 original session still valid after slide", st == 200, str(st))
+
+        print("== R209：agent key 写权限收口 ==")
+        st, r = http_post_json(port, "/api/agent-gw/register",
+                               {"name": "r209-solver", "capabilities": ["web"]}, headers=auth)
+        sk = r.get("agent_key", "")
+        check("R209 register solver", st == 200 and sk.startswith("agw_"), str(r)[:80])
+        st, r = http_post_json(port, "/api/agent-gw/register",
+                               {"name": "r209-observer", "role": "observer"}, headers=auth)
+        ok_key = r.get("agent_key", "")
+        check("R209 register observer", st == 200 and ok_key.startswith("agw_"), str(r)[:80])
+        attempt = {"action": "case.attempt", "params": {"dir": "wbtest", "case_dir": "cases/collabc",
+                   "hypothesis": "quick", "action": "x", "result": "y", "outcome": "failure"}}
+        # Bearer 形式的 agent key 也必须校验认领（此前只认 X-Agent-Key 头，换成 Bearer 即可绕过）
+        st, r = http_post_json(port, "/api/action", attempt, headers={"Authorization": "Bearer " + sk})
+        check("R209 Bearer agw_ cannot bypass claim check",
+              st == 403 and r.get("code") == "E_NOT_CLAIMED", f"{st} {str(r)[:80]}")
+        for hdr_name, hdr in (("X-Agent-Key", {"X-Agent-Key": ok_key}),
+                              ("Bearer", {"Authorization": "Bearer " + ok_key})):
+            st, r = http_post_json(port, "/api/action", attempt, headers=hdr)
+            check(f"R209 observer write denied via {hdr_name}",
+                  st == 403 and r.get("code") == "E_READONLY_ROLE", f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/agent-gw/claim", {"slug": "collabc"}, headers={"X-Agent-Key": ok_key})
+        check("R209 observer claim denied", st == 403 and r.get("code") == "E_READONLY_ROLE",
+              f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/agent-gw/heartbeat", {"status": "working"}, headers={"X-Agent-Key": ok_key})
+        check("R209 observer heartbeat allowed", st == 200 and r.get("ok") is True, f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/action", {"action": "submit.live", "params": {
+            "dir": "wbtest", "case_dir": "cases/collabc", "candidate_id": "C0001"}},
+            headers={"X-Agent-Key": sk})
+        check("R209 solver cannot submit.live", st == 403 and r.get("code") == "E_ADMIN_ONLY",
+              f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/action", {"action": "competition.remove_challenge", "params": {
+            "dir": "wbtest", "slug": "collabc"}}, headers={"X-Agent-Key": sk})
+        check("R209 solver cannot remove challenges", st == 403 and r.get("code") == "E_ADMIN_ONLY",
+              f"{st} {str(r)[:80]}")
+        st, r = http_post_json(port, "/api/task/start", {"dir": "wbtest", "slug": "collabc"},
+                               headers={"X-Agent-Key": sk})
+        check("R209 solver cannot start tasks", st == 403 and r.get("code") == "E_ADMIN_ONLY",
+              f"{st} {str(r)[:80]}")
+        st, body = http_get(port, "/api/agent-gw/invite?dir=wbtest", headers={"X-Agent-Key": sk})
+        check("R209 agent key cannot read invite (contains join token)",
+              st in (401, 403) and not (isinstance(body, (bytes, str)) and b"X-Join-Token" in body),
+              f"{st} {str(body)[:80]}")
+        st, r = http_post_json(port, "/api/action", attempt, headers=auth)
+        check("R209 admin session still allowed to write", st == 200, f"{st} {str(r)[:80]}")
+
+        print("== R209：介入提示词（唯一模板 + 对外地址）==")
+        import wb_core as _wc
+        _real_local_urls = _wc.local_urls
+        _wc.local_urls = lambda port_: ["http://127.0.0.1:8787/", "http://192.168.50.5:8787/",
+                                        "http://10.1.2.3:8787/"]
+        _old_exposed, _old_base = _rc.RUNTIME.get("exposed"), _rc.RUNTIME.get("base_url")
+        _rc.RUNTIME["exposed"] = True
+        try:
+            st, text = http_get(port, "/api/agent-gw/invite?dir=wbtest", headers=auth)
+            text = text.decode("utf-8") if isinstance(text, bytes) else str(text)
+            check("R209 invite served to admin", st == 200 and "你是 CTF 工作台的协作 agent" in text,
+                  f"{st} {text[:80]}")
+            check("R209 invite uses the LAN address, never 127.0.0.1, in commands",
+                  "curl -s -X POST http://192.168.50.5:8787/api/agent-gw/join" in text
+                  and "http://127.0.0.1:8787/api/" not in text, text[:200])
+            check("R209 invite lists other NICs as fallback (no loopback)",
+                  "备选地址" in text and "http://10.1.2.3:8787" in text and "127.0.0.1" not in text,
+                  text[:260])
+            for needle in ('"co":true', "agent-gw/env", '"dir":"wbtest"', "case.candidate_add",
+                           "agent-gw/whoami", "agent-gw/handoff", "agent-gw/release", "不抢题"):
+                check(f"R209 invite covers {needle}", needle in text, needle)
+            check("R209 invite names the competition", "比赛目录：wbtest" in text, text[:200])
+        finally:
+            _wc.local_urls = _real_local_urls
+            _rc.RUNTIME["exposed"] = _old_exposed
+            if _old_base is not None:
+                _rc.RUNTIME["base_url"] = _old_base
+        # hello（零认证）带共享状态，供队员浏览器显示「共享中」
+        st, r = http_get(port, "/api/agent-gw/hello")
+        check("R209 hello exposes shared flag", st == 200 and "exposed" in r and "base_url" in r,
+              str(r)[:80])
+
+        print("== R209：单实例守卫 / 横幅默认比赛 / 工具函数 ==")
+        check("R209 existing-instance probe recognises running workbench",
+              wb._existing_instance(port).get("workbench") is True)
+        import socket as _sock
+        _s = _sock.socket(); _s.bind(("127.0.0.1", 0)); _free = _s.getsockname()[1]; _s.close()
+        check("R209 existing-instance probe returns {} on a free port",
+              wb._existing_instance(_free) == {}, str(wb._existing_instance(_free)))
+        import io as _io, contextlib as _ctx
+        _buf = _io.StringIO()
+        with _ctx.redirect_stdout(_buf):
+            wb.print_banner(url="http://127.0.0.1:8787/", root=tmp, comps=[
+                {"dir": "aaa-empty", "name": "aaa-empty", "configured": False, "challenges": 0},
+                {"dir": "wbtest", "name": "wbtest", "configured": True, "challenges": 3}],
+                default="")
+        _banner = _buf.getvalue()
+        check("R209 banner default matches API rule (first configured, not first dir)",
+              "默认 wbtest" in _banner and "aaa-empty" not in _banner, _banner[:200])
+        st, r = http_get(port, "/api/competitions")
+        check("R209 banner and /api/competitions agree on default", r.get("default") == "wbtest",
+              str(r.get("default")))
+        ms, nc, cd, sd = _wc.make_slug, _wc.normalize_category, _wc.check_dir_name, _wc.safe_dir_name
+        check("R209 make_slug: mixed name → ascii + stable hash",
+              re.fullmatch(r"rsa_[0-9a-f]{6}", ms("RSA分析题")) is not None, ms("RSA分析题"))
+        check("R209 make_slug: pure CJK → ch_<hash>",
+              re.fullmatch(r"ch_[0-9a-f]{6}", ms("栈溢出入门")) is not None, ms("栈溢出入门"))
+        check("R209 make_slug: ascii name kept readable", ms("Baby RSA") == "baby_rsa", ms("Baby RSA"))
+        check("R209 make_slug: stable across calls", ms("RSA分析题") == ms("RSA分析题"))
+        check("R209 make_slug: dedupes against taken set",
+              ms("Baby RSA", taken={"baby_rsa"}) == "baby_rsa_2", ms("Baby RSA", taken={"baby_rsa"}))
+        for raw, want in (("密码", "crypto"), ("逆向", "reverse"), ("杂项", "misc"), ("取证", "forensics"),
+                          ("web-入门", "web"), ("re", "reverse"), ("Crypto", "crypto"), ("区块链", None)):
+            check(f"R209 normalize_category({raw}) == {want}", nc(raw) == want, str(nc(raw)))
+        for bad in ("a/b", "a\\b", "..", ".hidden", "CON", "x."):
+            try:
+                cd(bad); _raised = False
+            except ValueError:
+                _raised = True
+            check(f"R209 check_dir_name rejects {bad!r}", _raised)
+        check("R209 check_dir_name accepts CJK + spaces", cd("261115 新比赛") == "261115 新比赛")
+        check("R209 safe_dir_name strips dangerous chars", sd("2026 决赛/FINAL:x") == "2026 决赛 FINAL x",
+              sd("2026 决赛/FINAL:x"))
+        check("R209 within(): sibling-prefix dir is outside",
+              _wc.within(tmp / "doc", tmp / "doc_secret" / "a.md") is False
+              and _wc.within(tmp / "doc", tmp / "doc" / "a.md") is True)
+
+        print("== R209：文件夹导入（中文题名 / 附件入库 / 幂等 / 自动发现）==")
+        fc = tmp / "比赛" / "文件夹赛"
+        (fc / "密码" / "RSA分析题").mkdir(parents=True)
+        (fc / "密码" / "RSA分析题" / "task.py").write_text("print('rsa')", encoding="utf-8")
+        (fc / "密码" / "RSA分析题" / "题面.md").write_text("RSA 共模攻击：给了两组 c 和 n", encoding="utf-8")
+        (fc / "web" / "SQL 注入题").mkdir(parents=True)
+        (fc / "web" / "SQL 注入题" / "app.zip").write_bytes(b"PK\x05\x06" + b"\0" * 18)
+        (fc / "misc" / "空题目").mkdir(parents=True)          # 没有附件的题目也要能导入
+        (fc / "笔记").mkdir()
+        (fc / "笔记" / "notes.txt").write_text("not a challenge", encoding="utf-8")   # 不是分类目录
+        st, r = http_get(port, "/api/competition/importable")
+        found = next((x for x in r.get("importable", []) if x["dir"] == "文件夹赛"), None)
+        check("R209 importable discovers uninitialised folder tree (no auth needed)",
+              st == 200 and found and found["initialized"] is False and found["count"] == 3
+              and found["categories"] == {"crypto": 1, "web": 1, "misc": 1}, str(r)[:200])
+        check("R209 importable ignores archive dirs without category folders",
+              all(x["dir"] != "aaa-empty" and x["dir"] != "2606" for x in r.get("importable", [])),
+              str([x["dir"] for x in r.get("importable", [])]))
+        st, r = http_post_json(port, "/api/competition/scan-folder", {"name": "文件夹赛"}, headers=auth)
+        check("R209 scan-folder imports Chinese-named challenges",
+              st == 200 and r.get("ok") is True and r.get("registered") == 3 and r.get("skipped") == 0
+              and not r.get("errors"), str(r)[:240])
+        slugs = [x["slug"] for x in r.get("imported", [])]
+        check("R209 scan-folder slugs are ASCII (docker-safe)",
+              len(slugs) == 3 and all(re.fullmatch(r"[a-z0-9_]+", s) for s in slugs), str(slugs))
+        check("R209 scan-folder returns the competition dir for the UI to open",
+              r.get("dir") == "文件夹赛", str(r.get("dir")))
+        check("R209 scan-folder registers attachments as artifacts",
+              sum(x.get("artifacts", 0) for x in r.get("imported", [])) == 2
+              and next(x for x in r["imported"] if x["category"] == "web")["artifacts"] == 1, str(r)[:240])
+        st, view = http_get(port, "/api/competition?dir=" + urllib.parse.quote("文件夹赛"))
+        by_cat = {c["slug"]: c for c in view.get("challenges", [])}
+        rsa = next(c for c in view["challenges"] if c["name"] == "RSA分析题")
+        check("R209 scan-folder keeps the Chinese display name and alias category",
+              view.get("configured") is True and rsa["category"] == "crypto"
+              and rsa.get("description", "").startswith("RSA 共模攻击"), str(rsa)[:200])
+        check("R209 imported case has artifacts and README was not swallowed as an attachment",
+              rsa["case"].get("artifacts_count") == 1, str(rsa.get("case"))[:200])
+        check("R209 original files stay in place after import",
+              (fc / "密码" / "RSA分析题" / "task.py").is_file())
+        st, r = http_post_json(port, "/api/competition/scan-folder", {"name": "文件夹赛"}, headers=auth)
+        check("R209 scan-folder is idempotent (re-scan skips, no errors)",
+              r.get("registered") == 0 and r.get("skipped") == 3 and not r.get("errors"), str(r)[:240])
+        st, r = http_get(port, "/api/competition/importable")
+        check("R209 importable no longer lists a fully imported competition",
+              all(x["dir"] != "文件夹赛" for x in r.get("importable", [])),
+              str([x["dir"] for x in r.get("importable", [])]))
+        (fc / "crypto" / "ECC小题").mkdir(parents=True)
+        st, r = http_get(port, "/api/competition/importable")
+        found = next((x for x in r.get("importable", []) if x["dir"] == "文件夹赛"), None)
+        check("R209 importable reports newly added challenges of an imported competition",
+              found and found["initialized"] is True and found["count"] == 1, str(found))
+        st, r = http_post_json(port, "/api/competition/scan-folder", {"name": "文件夹赛"}, headers=auth)
+        check("R209 incremental import registers only the new challenge",
+              r.get("registered") == 1 and r.get("skipped") == 3, str(r)[:200])
+        st, r = http_post_json(port, "/api/competition/scan-folder", {"name": "aaa-empty"}, headers=auth)
+        check("R209 scan-folder on a dir without category tree explains the structure",
+              r.get("ok") is False and r.get("code") == "E_NO_TREE" and "分类" in r.get("hint", ""),
+              str(r)[:200])
+        check("R209 scan-folder does not initialise a dir that has nothing to import",
+              not (tmp / "比赛" / "aaa-empty" / "competition.json").exists())
+        # 知识库注入：此前 kb_search 的返回值被当 list 遍历，异常被吞，注入 100% 失效
+        st, prompt = http_get(port, f"/api/prompt?dir={urllib.parse.quote('文件夹赛')}&slug={rsa['slug']}")
+        prompt_text = prompt if isinstance(prompt, str) else json.dumps(prompt, ensure_ascii=False)
+        check("R209 prompt injects knowledge-base hits (was silently broken)",
+              st == 200 and "## 知识库命中" in prompt_text, prompt_text[:300])
+        # 环境接口不带 dir：按 slug 反查比赛（此前必 500）
+        _we.DOCKER_BIN = "docker"
+        st, r = http_post_json(port, "/api/agent-gw/env",
+                               {"slug": rsa["slug"], "action": "status"}, headers=auth)
+        check("R209 env endpoint resolves competition from slug without dir (was HTTP 500)",
+              st == 200, f"{st} {str(r)[:160]}")
+
+        print("== R209：Web 建赛 / 纳入已有目录 ==")
+        st, r = http_post_json(port, "/api/action",
+                               {"action": "competition.init", "params": {"name": "261115 新比赛"}}, headers=auth)
+        check("R209 competition.init keeps a CJK + space name as the dir and echoes it",
+              r.get("ok") is True and r.get("dir") == "261115 新比赛"
+              and (tmp / "比赛" / "261115 新比赛" / "competition.json").is_file(), str(r)[:200])
+        arch = tmp / "比赛" / "历史归档"
+        (arch / "cases" / "old_one").mkdir(parents=True)
+        (arch / "cases" / "old_one" / "case.json").write_text(json.dumps(
+            {"challenge": {"name": "Old One", "category": "misc"}, "status": "new",
+             "hypotheses": [], "attempts": [], "evidence": [], "candidates": [], "events": []}),
+            encoding="utf-8")
+        (arch / "README.md").write_text("# 我自己写的复盘索引", encoding="utf-8")
+        st, view = http_get(port, "/api/competition?dir=" + urllib.parse.quote("历史归档"))
+        check("R209 uninitialised dir exposes setup hints (orphan cases)",
+              view.get("configured") is False and view.get("setup", {}).get("orphan_cases") == 1,
+              str(view.get("setup")))
+        st, r = http_post_json(port, "/api/action", {"action": "competition.init", "params": {
+            "name": "历史归档", "dir_name": "历史归档", "adopt": True}}, headers=auth)
+        check("R209 adopt initialises an existing dir and registers orphan cases",
+              r.get("ok") is True and r.get("synced") is True
+              and "registered orphan case: old_one" in r.get("sync_stdout", ""), str(r)[:240])
+        check("R209 adopt never clobbers an existing README",
+              (arch / "README.md").read_text(encoding="utf-8") == "# 我自己写的复盘索引")
+        st, r = http_post_json(port, "/api/action", {"action": "competition.init", "params": {
+            "name": "x", "dir_name": "wbtest", "adopt": True}}, headers=auth)
+        check("R209 adopt refuses an already initialised competition", st == 400, f"{st} {str(r)[:120]}")
+        st, r = http_post_json(port, "/api/action", {"action": "competition.init", "params": {
+            "name": "bad", "dir_name": "a/b"}}, headers=auth)
+        check("R209 competition.init rejects path separators in dir_name", st == 400, str(r)[:120])
+
+        print("== R209：网关并发安全 / 防清空 / 调度 ==")
+        import wb_gateway as _wg
+        gw_path = tmp / "workbench-data" / "agent-gateway.json"
+        before_agents = len(_wg.directory(tmp).get("agents", []))
+        errors_conc, regs = [], []
+        _reg_lock = threading.Lock()
+
+        def _join_n(i):
+            try:
+                out = _wg.register(tmp, f"conc-{i}", ["web"])
+                with _reg_lock:
+                    regs.append(out["agent"]["name"])
+            except Exception as exc:  # noqa: BLE001
+                with _reg_lock:
+                    errors_conc.append(repr(exc))
+        _ths = [threading.Thread(target=_join_n, args=(i,)) for i in range(12)]
+        [t.start() for t in _ths]
+        [t.join(timeout=30) for t in _ths]
+        names_now = {a.get("name") for a in _wg.directory(tmp).get("agents", [])}
+        check("R209 12 concurrent registrations all survive (store is locked + atomic)",
+              not errors_conc and all(f"conc-{i}" in names_now for i in range(12)),
+              f"errs={errors_conc[:2]} missing={[i for i in range(12) if f'conc-{i}' not in names_now]}")
+        on_disk = json.loads(gw_path.read_text(encoding="utf-8"))
+        check("R209 store on disk is complete after concurrent writes",
+              len(on_disk.get("agents", [])) == before_agents + 12
+              and not list(gw_path.parent.glob("agent-gateway.json.tmp*")),
+              f"disk={len(on_disk.get('agents', []))} expect={before_agents + 12}")
+        try:
+            _wg._save(tmp, {"agents": [], "claims": []})
+            _wipe_blocked = False
+        except RuntimeError:
+            _wipe_blocked = True
+        check("R209 wipe guard refuses to overwrite a populated roster with an empty one", _wipe_blocked)
+        good_text = gw_path.read_text(encoding="utf-8")
+        gw_path.write_text('{"agents": [ {"name": "x"', encoding="utf-8")   # 写到一半的坏文件
+        _wg._dir_cache_clear()
+        check("R209 a corrupt store file is never reported as an empty roster",
+              len(_wg._load(tmp).get("agents", [])) == before_agents + 12)
+        gw_path.write_text(good_text, encoding="utf-8")
+        _wg._dir_cache_clear()
+        # 调度：续做优先 + 显式接手 = 共解
+        st, r = http_post_json(port, "/api/agent-gw/register", {"name": "r209-disp-a"}, headers=auth)
+        ka = r.get("agent_key", "")
+        st, r = http_post_json(port, "/api/agent-gw/register", {"name": "r209-disp-b"}, headers=auth)
+        kb_ = r.get("agent_key", "")
+        ha, hb = {"X-Agent-Key": ka}, {"X-Agent-Key": kb_}
+        st, d1 = http_get(port, "/api/agent-gw/dispatch?dir=" + urllib.parse.quote("文件夹赛"), headers=ha)
+        st2, d2 = http_get(port, "/api/agent-gw/dispatch?dir=" + urllib.parse.quote("文件夹赛"), headers=ha)
+        check("R209 dispatch resumes the agent's own claim first",
+              st == 200 and st2 == 200 and d1.get("assignment") and d2.get("assignment")
+              and d1["assignment"]["slug"] == d2["assignment"]["slug"], f"{str(d1)[:120]} | {str(d2)[:120]}")
+        st, d3 = http_get(port, "/api/agent-gw/dispatch?dir=" + urllib.parse.quote("文件夹赛")
+                          + "&slug=" + d1["assignment"]["slug"], headers=hb)
+        held = [c.get("agent_name") for c in _wg.active_claims(tmp) if c.get("slug") == d1["assignment"]["slug"]]
+        check("R209 explicit dispatch onto a held challenge joins as co-solver instead of stealing",
+              st == 200 and d3.get("co_solving") is True and d3["assignment"]["dir"] == "文件夹赛"
+              and "r209-disp-a" in held and "r209-disp-b" in held, f"{str(d3)[:160]} held={held}")
+        st, dd = http_get(port, "/api/agent-gw/dispatch?dir=" + urllib.parse.quote("文件夹赛")
+                          + "&slug=" + d1["assignment"]["slug"] + "&dry_run=1", headers={"X-Agent-Key": sk})
+        check("R209 dry_run never claims", st == 200 and dd.get("dry_run") is True
+              and not any(c.get("agent_name") == "r209-solver" for c in _wg.active_claims(tmp)),
+              str(dd)[:160])
+        st, r = http_post_json(port, "/api/agent-gw/env", {"slug": "no-such-slug", "action": "open"},
+                               headers=auth)
+        check("R209 env endpoint reports unknown slug (no 500)", st == 404, f"{st} {str(r)[:120]}")
+
+        print("== R209：下载响应头 / selftest / 健康卡 ==")
+        dl = comp / "docs" / "下载 测试.md"
+        dl.parent.mkdir(exist_ok=True)
+        dl.write_text("# 下载", encoding="utf-8")
+        _req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/file?dir=wbtest&path=" + urllib.parse.quote("docs/下载 测试.md") + "&download=1",
+            headers=auth)
+        with urllib.request.urlopen(_req, timeout=15) as _resp:
+            _cd = _resp.headers.get("Content-Disposition", "")
+            _ctype = _resp.headers.get("Content-Type", "")
+            _body = _resp.read()
+        check("R209 file download route is reachable (was shadowed by the preview branch)",
+              _ctype.startswith("application/octet-stream") and _body == "# 下载".encode("utf-8"),
+              f"{_ctype} {_body[:40]!r}")
+        check("R209 Content-Disposition carries RFC 5987 filename* (was a literal {urllib...} string)",
+              "filename*=UTF-8''" in _cd and "%E4%B8%8B%E8%BD%BD" in _cd and "{urllib" not in _cd, _cd[:160])
+        st, r = http_post_json(port, "/api/action", {"action": "selftest.run", "params": {}}, headers=auth)
+        check("R209 selftest.run reports ok (exit flag was missing → always false)",
+              r.get("ok") is True and r.get("running") is True, str(r)[:160])
+        st, r = http_get(port, "/api/health/detail")
+        _names = [m.get("name") for m in (r.get("modules") or [])]
+        check("R209 health no longer advertises the removed achievements page",
+              "积分与成就" not in _names and "排行榜数据" in _names, str(_names))
+        # candidate_add 写比赛级事件（SSE / AI 看板靠它刷新）并推进状态
+        st, r = http_post_json(port, "/api/action", {"action": "case.candidate_add", "params": {
+            "dir": "wbtest", "case_dir": "cases/collabc", "flag": "flag{r209_test_candidate}"}}, headers=auth)
+        evs = (comp / "events.jsonl").read_text(encoding="utf-8", errors="replace")
+        check("R209 candidate_add is mirrored to the competition event stream",
+              r.get("ok") is True and "candidate_added" in evs, str(r)[:120])
+        # 静态资源 ETag 用纳秒 mtime：同一秒内把文件改写成同样长度后，浏览器带着旧
+        # If-None-Match 不能再拿到 304（否则新旧 ES 模块混载，app.js 静默不执行）
+        _ti = HERE / "static" / "theme-init.js"
+        _st0 = _ti.stat()
+        try:
+            etag1 = http_headers(port, "/static/theme-init.js").get("etag", "")
+            os.utime(_ti, ns=(_st0.st_atime_ns, _st0.st_mtime_ns + 1_000_000))
+            etag2 = http_headers(port, "/static/theme-init.js").get("etag", "")
+            check("R209 static ETag tracks mtime at nanosecond precision",
+                  bool(etag1) and etag1 != etag2 and etag2.startswith('W/"'),
+                  f"{etag1!r} vs {etag2!r}")
+        finally:
+            os.utime(_ti, ns=(_st0.st_atime_ns, _st0.st_mtime_ns))
+        _rc.RUNTIME["auth_token"] = ""
+
         st, _ = http_get(port, "/")
         check("index served", st == 200)
         h = http_headers(port, "/")
@@ -1950,6 +2391,36 @@ def main() -> int:
               and "/static/theme-init.js" in idx_html
               and 'data-theme="dark"' not in idx_html,
               f"scripts={idx_html.count('<script')}")
+        # R209 启动看门狗：app.js 是模块脚本，任一静态请求挂住或模块求值抛错时整页停在
+        # 初始 HTML（实测：29 个静态资源挂住 1 个 = 页面死掉且没有任何提示）。
+        # theme-init.js 在模块之外兜底；boot() 必须在第一个 await 之前标记「已启动」
+        check("index loads theme-init before the module script (R209)",
+              idx_html.index("/static/theme-init.js") < idx_html.index("/static/app.js"))
+        theme_src = (HERE / "static" / "theme-init.js").read_text(encoding="utf-8")
+        check("theme-init has boot watchdog (R209)",
+              "wb.bootRetryAt" in theme_src and "wbBooted" in theme_src
+              and 'addEventListener("error"' in theme_src and "Date.now() - last > 60000" in theme_src,
+              "theme-init.js 缺启动看门狗（自动刷新一次 + 错误条 + 防循环）")
+        app_src = (HERE / "static" / "app.js").read_text(encoding="utf-8")
+        boot_body = "\n".join(l for l in app_src[app_src.index("async function boot()"):].splitlines()
+                              if not l.strip().startswith("//"))
+        first_await = re.search(r"\bawait\b", boot_body)
+        check("boot marks booted before first await (R209)",
+              "dataset.wbBooted = \"1\"" in boot_body
+              and first_await is not None
+              and boot_body.index("wbBooted") < first_await.start(),
+              "boot() 第一个 await 之前没有设置 data-wb-booted，看门狗会误判为未启动而刷新页面")
+        # R201 遗留：dEnv 的模板字符串结尾多了一个引号——每道题的「环境」页签底部都渲染出孤立的 "
+        detail_src = (HERE / "static" / "views" / "detail.js").read_text(encoding="utf-8")
+        check("detail env template has no stray quote (R209)",
+              "envImageSection(c)}`;" in detail_src and not re.search(r'\}"`;', detail_src),
+              "detail.js 里有模板以 }\"` 结尾，页面会多渲染一个引号")
+        # 引擎没运行时镜像一律查不到：要写「未知 + 怎么办」，不能标成红色「未构建」
+        env_src = (HERE / "static" / "views" / "env.js").read_text(encoding="utf-8")
+        check("image badges distinguish engine-down from not-built (R209)",
+              "export function imageBadge" in env_src and "dockerStateLabel" in env_src
+              and "imageBadge(st," in detail_src and "dockerStateLabel(st)" in detail_src,
+              "env.js/detail.js 缺 imageBadge / dockerStateLabel")
         st, css_body = http_get(port, "/static/style.css")
         css_text = css_body.decode("utf-8") if isinstance(css_body, bytes) else ""
         check("style has dark theme block", '[data-theme="dark"]' in css_text)

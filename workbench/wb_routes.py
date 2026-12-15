@@ -24,6 +24,7 @@ import wb_env
 import wb_gateway
 import wb_core as _core
 import wb_actions
+import wb_banner
 from wb_actions import ACTIONS, _db_path_of, run_script, selftest_status
 from wb_core import (looks_textual, read_json, safe_join, resolve_competition, competition_view,
                      case_summary, file_tree, build_prompt, kb_search, list_competitions,
@@ -142,7 +143,7 @@ _READONLY_API = {
     "/api/health/detail", "/api/env/status", "/api/inbox/status",
     "/api/docs/tree", "/api/resources", "/api/agent-gw/join-info",
     "/api/autosubmit", "/api/kb/stats", "/api/selftest", "/api/gateway/usage",
-    "/api/docs/file", "/api/connections",
+    "/api/docs/file", "/api/connections", "/api/competition/importable",
 }
 
 
@@ -182,6 +183,14 @@ def _admin_ok(headers, qs=None) -> bool:
     return _verify_session(value)
 
 
+def _is_loopback(ip: str) -> bool:
+    """回环对端判定（含 IPv4-mapped IPv6，如 ::ffff:127.0.0.1）。"""
+    ip = str(ip or "").strip("[]").lower()
+    if ip.startswith("::ffff:"):
+        ip = ip[7:]
+    return ip == "::1" or ip.startswith("127.")
+
+
 def _client_token(headers, qs) -> str:
     """从 Bearer / Cookie: wb_session= / X-Agent-Key 读取凭证。不接受 ?token= 查询串。"""
     auth = headers.get("Authorization", "")
@@ -199,15 +208,22 @@ def _client_token(headers, qs) -> str:
 
 
 def _check_origin(headers) -> bool:
-    """--token 模式下的 CSRF 防护：浏览器 Origin 必须在本机源白名单内。
+    """--token 模式下的 CSRF 防护：浏览器 Origin 必须与本请求同源，或在本机地址白名单内。
 
-    Agent 请求不带 Origin，自动放行；白名单覆盖 loopback + 全部网卡
-    （含局域网/Tailscale），与 local_urls() 同一组地址。
+    Agent 请求不带 Origin，自动放行。同源按「Origin 主机 == Host 头」判定——
+    队友用主机名（http://desktop-xxx:8787）访问时 Origin 不在 IP 白名单里，
+    以前会被当成跨来源拒绝，表现为「能看不能点」。
     """
     if not _core.RUNTIME.get("auth_token"):
         return True
     origin = headers.get("Origin", "")
     if not origin:
+        return True
+    try:
+        o_host = urllib.parse.urlparse(origin).netloc.lower()
+    except ValueError:
+        o_host = ""
+    if o_host and o_host == str(headers.get("Host") or "").strip().lower():
         return True
     return origin in _local_origins()
 
@@ -227,8 +243,110 @@ def _local_origins() -> list[str]:
 
 
 class RoutesMixin:
+    # -- 凭证 ------------------------------------------------------------
+    def _session_from_cookie(self) -> str:
+        raw = ""
+        for pair in self.headers.get("Cookie", "").split(";"):
+            pair = pair.strip()
+            if pair.startswith(_SESSION_COOKIE + "="):
+                raw = pair[len(_SESSION_COOKIE) + 1:]
+        return raw if raw and _verify_session(raw) else ""
+
+    def _slide_session(self) -> None:
+        """会话滑动续期：cookie 会话剩余不足一半时，随本次响应换发新 cookie。
+
+        管理员只要一直在操作就永不掉线；闲置超过 TTL 才过期（前端会自动重登）。
+        新 cookie 经 _security_headers 下发——所有响应路径都会经过它。
+        """
+        self._slide_cookie = None
+        if not _core.RUNTIME.get("auth_token"):
+            return
+        raw = self._session_from_cookie()
+        if not raw:
+            return
+        try:
+            payload = json.loads(_b64url_decode(raw.rpartition(".")[0]))
+            remaining = int(payload.get("exp", 0)) - int(time.time())
+        except Exception:  # noqa: BLE001
+            return
+        if 0 <= remaining < _SESSION_TTL // 2:
+            session, expires_in = _issue_session()
+            self._slide_cookie = (
+                f"{_SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; "
+                f"Max-Age={expires_in}; Path=/")
+
+    def _send_session(self, extra: dict | None = None) -> None:
+        session, expires_in = _issue_session()
+        self._slide_cookie = None   # 本响应自己下发 cookie，不叠加滑动续期
+        payload = json.dumps({"session": session, "expires_in": expires_in,
+                              **(extra or {})}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Set-Cookie",
+                         f"{_SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; "
+                         f"Max-Age={expires_in}; Path=/")
+        self.send_header("Content-Length", str(len(payload)))
+        self._security_headers()
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _send_attachment(self, data: bytes, fname: str, ctype: str) -> None:
+        """文件下载响应。Content-Disposition 按 RFC 6266/5987 写：
+        ASCII 回退名 + `filename*=UTF-8''<百分号编码>`（此前把 '' 写丢，非 ASCII 文件名乱码）。"""
+        ascii_name = fname.encode("ascii", "ignore").decode().replace('"', "") or "download.bin"
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{ascii_name}"; '
+                             f"filename*=UTF-8''{urllib.parse.quote(fname)}")
+            self.send_header("Content-Length", str(len(data)))
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(data)
+        except (ConnectionError, BrokenPipeError):
+            pass   # 客户端取消下载
+
+    def _admin_denied(self, what: str = ""):
+        """管理员校验失败的统一应答——401 与 403 必须分开。
+
+        无凭证 / 会话过期 → 401（浏览器据此静默重登后重试）；
+        带的是 agent key → 403（身份有效但权限不足）。
+        此前一律回 403，而前端只对 401 续期：15 分钟会话一过期，AI 看板就永久
+        卡在「需要访问令牌」，本机管理员也操控不了接入。
+        """
+        if _client_token(self.headers, {}).startswith(wb_gateway.KEY_PREFIX):
+            return self._error(403, f"{what}仅限管理员（agent key 无权）", code="E_ADMIN_REQUIRED")
+        return self._error(401, f"{what}需要管理员会话", code="E_AUTH_REQUIRED",
+                           hint="浏览器会自动续期；其他设备用启动窗口里的令牌登录")
+
+    def auth_local(self) -> None:
+        """POST /api/auth/local：服务器本机（回环连接）免令牌登录为管理员。
+
+        「本机即管理员」——开放模式（未配令牌）本来就是这个原则；共享模式只是多绑了
+        一张网卡，本机浏览器却要手动粘贴令牌才能管 AI 接入，与原则矛盾。
+        仅回环对端可用：能从 127.0.0.1 发请求的进程同样读得到
+        workbench-data/lan-token.txt，不扩大权限面。浏览器跨站请求带 Origin，
+        不在本机白名单即拒。--no-local-admin 可关闭。
+        """
+        if not _core.RUNTIME.get("auth_token"):
+            return self._json({"ok": True, "session": "", "expires_in": 0, "local": True})
+        if _core.RUNTIME.get("no_local_admin"):
+            return self._error(403, "本机免密登录已关闭（--no-local-admin）", code="E_LOCAL_ADMIN_OFF")
+        if not _is_loopback(self.client_address[0]):
+            return self._error(403, "仅服务器本机可用", code="E_LOCAL_ONLY")
+        if not _check_origin(self.headers):
+            return self._error(403, "跨来源请求被拒绝", code="E_BAD_ORIGIN")
+        self._send_session({"local": True})
+
     def do_GET(self):
         self._track_client()
+        self._slide_session()
+        self._raw_cache = None       # keep-alive 连接复用同一 handler：逐请求重置
+        self._agent = None
         if _core.RUNTIME.get("verbose"):
             print(f"{self.command} {self._redact(self.path)}", file=sys.stderr, flush=True)
         parsed = urllib.parse.urlparse(self.path)
@@ -244,7 +362,11 @@ class RoutesMixin:
             if route == "/api/agent-gw/hello":
                 base = _core.RUNTIME.get("base_url") or \
                     f"http://127.0.0.1:{_core.RUNTIME.get('port', 8787)}/"
-                return self._json(wb_gateway.onboarding_payload(base))
+                payload = wb_gateway.onboarding_payload(base)
+                # 共享状态不是秘密（队员浏览器据此显示「共享中」）；入网码仍只对管理员下发
+                payload["exposed"] = bool(_core.RUNTIME.get("exposed"))
+                payload["base_url"] = base
+                return self._json(payload)
             if route.startswith("/api/") and not _authorized(self.headers, qs, route):
                 self.send_response(401)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -290,6 +412,8 @@ class RoutesMixin:
                     "competitions": competitions,
                     "default": select_default_competition(competitions, _core._default_competition),
                 })
+            if route == "/api/competition/importable":
+                return self.competition_importable()
             if route == "/api/competition":
                 comp = resolve_competition(qs.get("dir", ""))
                 if not comp or not comp.is_dir():
@@ -297,7 +421,9 @@ class RoutesMixin:
                 return self._json(competition_view(comp))
             if route == "/api/case":
                 comp = resolve_competition(qs.get("dir", ""))
-                case_dir = safe_join(comp or Path(), qs.get("case_dir", ""))
+                if not comp or not comp.is_dir():
+                    return self._error(404, "unknown competition")
+                case_dir = safe_join(comp, qs.get("case_dir", ""))
                 if not case_dir or not (case_dir / "case.json").exists():
                     return self._error(404, "case.json not found")
                 payload = read_json(case_dir / "case.json", {})
@@ -306,7 +432,9 @@ class RoutesMixin:
                 return self._json(payload)
             if route == "/api/events":
                 comp = resolve_competition(qs.get("dir", ""))
-                events_path = (comp or Path()) / "events.jsonl"
+                if not comp or not comp.is_dir():
+                    return self._error(404, "unknown competition")
+                events_path = comp / "events.jsonl"
                 events = []
                 if events_path.exists():
                     lines = events_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -315,10 +443,23 @@ class RoutesMixin:
                 return self._json({"events": events})
             if route == "/api/tree":
                 comp = resolve_competition(qs.get("dir", ""))
-                base = safe_join(comp or Path(), qs.get("path") or ".")
+                if not comp or not comp.is_dir():
+                    return self._error(404, "unknown competition")
+                base = safe_join(comp, qs.get("path") or ".")
                 if not base or not base.is_dir():
                     return self._error(404, "dir not found")
                 return self._json({"tree": file_tree(base)})
+            if route == "/api/file" and qs.get("download") == "1":
+                # 必须排在通用 /api/file 之前——此前写在后面，下载分支永远走不到
+                comp = resolve_competition(qs.get("dir", ""))
+                if not comp or not comp.is_dir():
+                    return self._error(404, "unknown competition")
+                target = safe_join(comp, qs.get("path") or "")
+                if not target or not target.is_file():
+                    return self._error(404, "file not found")
+                self._send_attachment(target.read_bytes()[:_core.MAX_FILE_BYTES * 4],
+                                      target.name, "application/octet-stream")
+                return
             if route == "/api/file":
                 return self.api_file(qs)
             if route == "/api/tasks":
@@ -369,22 +510,6 @@ class RoutesMixin:
                 if not comp or not comp.is_dir():
                     return self._error(404, "unknown competition")
                 return self._json(envb.status_data_cached(comp))
-            if route == "/api/file" and qs.get("download") == "1":
-                comp = resolve_competition(qs.get("dir", ""))
-                target = safe_join(comp or Path(), qs.get("path") or "")
-                if not target or not target.is_file():
-                    return self._error(404, "file not found")
-                data = target.read_bytes()[:_core.MAX_FILE_BYTES * 4]
-                fname = target.name
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Disposition",
-                                 f'attachment; filename="{fname.encode("ascii", "ignore").decode() or "download.bin"}"; filename*=UTF-8''{urllib.parse.quote(fname)}')
-                self.send_header("Content-Length", str(len(data)))
-                self._security_headers()
-                self.end_headers()
-                self.wfile.write(data)
-                return
             if route == "/api/inbox/status":
                 # R173：半接入比赛——inbox/ 待导入条目（注册页签显示投料口状态）
                 comp = resolve_competition(qs.get("dir", ""))
@@ -398,19 +523,12 @@ class RoutesMixin:
                                    "pending": items})
             if route == "/api/export/download":
                 comp = resolve_competition(qs.get("dir", ""))
-                target = safe_join((comp or Path()) / "交付", qs.get("name") or "")
-                if not comp or not target or not target.is_file() or target.suffix != ".zip":
+                if not comp or not comp.is_dir():
+                    return self._error(404, "unknown competition")
+                target = safe_join(comp / "交付", qs.get("name") or "")
+                if not target or not target.is_file() or target.suffix != ".zip":
                     return self._error(404, "package not found")
-                data = target.read_bytes()
-                fname = target.name
-                self.send_response(200)
-                self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Disposition",
-                                 f'attachment; filename="{fname.encode("ascii", "ignore").decode() or "deliver.zip"}"; filename*=UTF-8\'\'{urllib.parse.quote(fname)}')
-                self.send_header("Content-Length", str(len(data)))
-                self._security_headers()
-                self.end_headers()
-                self.wfile.write(data)
+                self._send_attachment(target.read_bytes(), target.name, "application/zip")
                 return
             if route == "/api/docs/tree":
                 comp = resolve_competition(qs.get("dir", ""))
@@ -422,7 +540,7 @@ class RoutesMixin:
                                        "note": "docs_path not configured"})
                 base = Path(docs_base).resolve()
                 target = (base / (qs.get("path") or ".")).resolve()
-                if not str(target).startswith(str(base)):
+                if not _core.within(base, target):
                     return self._error(403, "path outside docs_path")
                 if not target.is_dir():
                     return self._error(404, "dir not found")
@@ -436,7 +554,7 @@ class RoutesMixin:
                     return self._error(404, "docs_path not configured")
                 base = Path(docs_base).resolve()
                 target = (base / (qs.get("path") or "")).resolve()
-                if not str(target).startswith(str(base)) or not target.is_file():
+                if not _core.within(base, target) or not target.is_file():
                     return self._error(404, "file not found")
                 size = target.stat().st_size
                 data = target.read_bytes()[:_core.MAX_FILE_BYTES]
@@ -640,8 +758,10 @@ class RoutesMixin:
                                    "max_live": int(entry.get("max_live", 3))})
             if route == "/api/submissions":
                 comp = resolve_competition(qs.get("dir", ""))
-                path = (comp or Path()) / "submissions.jsonl"
+                if not comp or not comp.is_dir():   # dir 缺失/未知：不回退到进程工作目录
+                    return self._error(404, "unknown competition")
                 lines = []
+                path = comp / "submissions.jsonl"
                 if path.exists():
                     lines = [l for l in path.read_text(encoding="utf-8",
                             errors="replace").splitlines() if l.strip()]
@@ -1116,7 +1236,9 @@ class RoutesMixin:
 
     def api_file(self, qs: dict):
         comp = resolve_competition(qs.get("dir", ""))
-        target = safe_join(comp or Path(), qs.get("path", ""))
+        if not comp or not comp.is_dir():
+            return self._error(404, "unknown competition")
+        target = safe_join(comp, qs.get("path", ""))
         if not target or not target.is_file():
             return self._error(404, "file not found")
         size = target.stat().st_size
@@ -1227,20 +1349,7 @@ class RoutesMixin:
         if not token or not hmac.compare_digest(token, _core.RUNTIME.get("auth_token", "")):
             return self._error(401, "令牌无效", code="E_BAD_TOKEN",
                                hint="检查 --token / WB_TOKEN 是否匹配")
-        session, expires_in = _issue_session()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Set-Cookie",
-                         f"{_SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; "
-                         f"Max-Age={expires_in}; Path=/")
-        self._security_headers()
-        payload = json.dumps({"session": session, "expires_in": expires_in}).encode("utf-8")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        try:
-            self.wfile.write(payload)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        self._send_session()
 
     def _is_agent_key_call(self) -> bool:
         """R104：识别 agent key 调用——注册/吊销等管理端点仅限 admin 凭证。"""
@@ -1258,16 +1367,76 @@ class RoutesMixin:
             return auth[7:].strip()
         return ""
 
+    def _raw_body(self) -> bytes:
+        """请求体只读一次并缓存（keep-alive 连接上二次 read 会阻塞到超时）。"""
+        if getattr(self, "_raw_cache", None) is None:
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                length = 0
+            self._raw_cache = self.rfile.read(length) if length > 0 else b""
+        return self._raw_cache
+
     def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if not length:
+        raw = self._raw_body().decode("utf-8", errors="replace")
+        if not raw.strip():
             return {}
-        raw = self.rfile.read(length).decode("utf-8", errors="replace")
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError(f"请求体不是合法 JSON：{exc}") from exc
         return data if isinstance(data, dict) else {}
+
+    # agent key 的写权限边界（管理员/队员会话不受此限）
+    _AGENT_POST_DENY = {
+        "/api/agent-gw/join-token", "/api/agent-gw/revoke",
+        "/api/agent-gw/invite", "/api/share", "/api/share/base-url",
+        "/api/competition/scan-folder", "/api/sandbox", "/api/autosubmit",
+        "/api/task/start", "/api/task/stop", "/api/hunter/start", "/api/agent/start",
+        "/api/env/build", "/api/env/registry", "/api/env/push", "/api/env/services/down",
+        "/api/env/verify",
+    }
+    _AGENT_ACTION_DENY = {
+        "submit.live", "competition.init", "competition.remove_challenge", "competition.set_docs",
+        "competition.set_mode", "competition.set_scoring", "competition.add_team", "selftest.run",
+    }
+    _OBSERVER_POST_OK = {"/api/agent-gw/label", "/api/agent-gw/heartbeat"}
+
+    def _agent_write_denied(self, path: str):
+        """带 agent key 的写请求按角色收口：放行返回 None，否则返回拒绝响应。
+
+        此前只有「X-Agent-Key 头 + case.* 动作」才校验——把同一把密钥放进
+        Authorization: Bearer 就能绕过 observer 只读与认领校验；observer 也照样能调
+        submit.live / competition.init / task/start 这类与解题无关的管理写接口。
+        """
+        key = self._agent_key()
+        try:
+            agent = wb_gateway.authenticate(_core.ROOT, key)
+        except PermissionError as exc:
+            return self._error(401, str(exc), code="E_BAD_AGENT_KEY")
+        if agent is None:
+            return self._error(401, "无效或已撤销的 agent key", code="E_BAD_AGENT_KEY")
+        self._agent = agent
+        if (agent.get("role") or "solver") == "observer" and path not in self._OBSERVER_POST_OK:
+            return self._error(403, "observer 角色只读（只能 label / heartbeat）",
+                               code="E_READONLY_ROLE")
+        if path in self._AGENT_POST_DENY:
+            return self._error(403, f"{path} 仅限管理员（agent key 无权）", code="E_ADMIN_ONLY")
+        if path == "/api/action":
+            try:
+                denied = self._agent_action_denied(str(self._body().get("action") or ""))
+            except ValueError:
+                denied = None   # JSON 坏体留给 /api/action 分支按原样报 400
+            if denied is not None:
+                return denied
+        return None
+
+    def _agent_action_denied(self, action: str):
+        if action in self._AGENT_ACTION_DENY:
+            what = "真实提交 flag 由人工在「Flag 审核」放行" if action == "submit.live" \
+                else "该动作会改动比赛结构/配置"
+            return self._error(403, f"动作 {action} 仅限管理员——{what}", code="E_ADMIN_ONLY")
+        return None
 
     def agent_gw_register(self):
         try:
@@ -1357,7 +1526,7 @@ class RoutesMixin:
 
     def agent_gw_join_info(self):
         if not _admin_ok(self.headers):
-            return self._error(403, "仅管理员可查看入网码", code="E_ADMIN_REQUIRED")
+            return self._admin_denied("查看入网码 ")
         port = _core.RUNTIME.get("port", 8787)
         exposed = bool(_core.RUNTIME.get("exposed"))
         urls = list(_core.local_urls(port)) if exposed else [f"http://127.0.0.1:{port}/"]
@@ -1383,7 +1552,7 @@ class RoutesMixin:
         切换经 0.25s timer 执行——先应答再关旧监听，worker 线程内同步切换会自等待死锁。
         """
         if not _admin_ok(self.headers, qs):
-            return self._error(403, "仅管理员可切换共享模式", code="E_ADMIN_REQUIRED")
+            return self._admin_denied("切换共享模式 ")
         try:
             body = self._body()
         except Exception:  # noqa: BLE001
@@ -1408,7 +1577,7 @@ class RoutesMixin:
         校验：必须是本机当前网卡地址之一（拒绝任意 URL 注入 brief）。
         """
         if not _admin_ok(self.headers):
-            return self._error(403, "仅管理员可切换地址", code="E_ADMIN_REQUIRED")
+            return self._admin_denied("切换推荐地址 ")
         try:
             body = self._body()
         except Exception:  # noqa: BLE001
@@ -1420,6 +1589,9 @@ class RoutesMixin:
         if url not in urls or url.startswith("http://127.0.0.1"):
             return self._error(400, "地址必须是本机当前网卡地址之一", code="E_BAD_URL")
         _core.set_lan_url_pref(_core.ROOT, url)
+        # 同步运行态：/api/agent-gw/hello、join 响应与入网简报里的地址才会立刻换过来
+        # （此前只落了 lan-url.txt，要重启才生效）
+        _core.RUNTIME["base_url"] = _core.effective_base_url(urls, _core.ROOT)
         return self._json({"ok": True, "base_url": url, "urls": urls})
 
     def agent_gw_heartbeat(self):
@@ -1446,66 +1618,142 @@ class RoutesMixin:
                                    **({"allowed": _t[2]} if len(_t) > 2 else {})}, 400)
             return self._error(400, str(exc), code="E_INVALID")
 
+    def competition_importable(self):
+        """GET /api/competition/importable：发现「按文件夹组织、尚未导入」的题目。
+
+        对 比赛/ 下每个目录做只读扫描（只认已知类别名的二级目录，历史归档里的
+        「比赛文档」之类不会被误判）：
+          - 未初始化的目录：整场可导入 → {dir, initialized: false, categories, count}
+          - 已初始化的比赛：分类目录里新出现的题目 → {dir, initialized: true, pending, count}
+        前端据此在总览顶部给出「一键导入」横幅——用户在文件管理器里建好
+        比赛/比赛/分类/题目/ 目录树后，刷新页面就能看到入口，不必手输目录名。
+        """
+        out = []
+        if not _core.COMPETITIONS_DIR.is_dir():
+            return self._json({"importable": out})
+        for d in sorted(_core.COMPETITIONS_DIR.iterdir(), key=lambda p: p.name.lower()):
+            if not d.is_dir() or d.name.startswith((".", "_")):
+                continue
+            try:
+                tree = _core.scan_folder_tree(d, strict=True)
+            except OSError:
+                continue
+            if not tree:
+                continue
+            cfg = _core.read_json(d / "competition.json", {}) or {}
+            names = {str(c.get("name") or "") for c in cfg.get("challenges", [])}
+            initialized = bool(cfg)
+            cats = {}
+            count = 0
+            for cat in tree:
+                fresh = [ch for ch in cat["challenges"] if initialized and ch["name"] in names]
+                n = len(cat["challenges"]) - (len(fresh) if initialized else 0)
+                if n:
+                    cats[cat["category"]] = n
+                    count += n
+            if not count:
+                continue
+            name = str(cfg.get("name") or "") if initialized else d.name
+            out.append({"dir": d.name, "name": name, "initialized": initialized,
+                        "categories": cats, "count": count})
+        return self._json({"importable": out})
+
     def competition_scan_folder(self):
-        """R208：文件夹扫描导入——在比赛/ 下建 一级=比赛/二级=分类/三级=题目 目录树，
-        一键扫描注册为正式比赛（自动 init + add-challenge + 建 case）。"""
+        """文件夹导入：比赛/<comp>/<分类>/<题目>/ → 注册题目 + 建 case + 附件入库。
+
+        - slug 一律 ASCII（make_slug）：中文题目名不再生成打不开容器的 slug
+        - 题目目录里的附件经 case_manager artifact-add 入库；README/题面.md 作题面描述
+        - 幂等：按题目名判断已注册，重复扫描只导新题（原文件留在原处，不删）
+        """
         try:
             body = self._body()
             if not _admin_ok(self.headers):
-                return self._error(403, "需要管理员凭证", code="E_ADMIN_REQUIRED")
+                return self._admin_denied("文件夹导入 ")
             comp_name = str(body.get("name") or "").strip()
             if not comp_name:
                 return self._error(400, "name 必填（比赛/ 下的一级目录名）", code="E_INVALID")
+            try:
+                _core.check_dir_name(comp_name)
+            except ValueError as exc:
+                return self._error(400, str(exc), code="E_INVALID")
             comp_dir = _core.resolve_competition(comp_name)
             if not comp_dir or not comp_dir.is_dir():
                 return self._error(404, f"目录不存在：比赛/{comp_name}", code="E_UNKNOWN_COMP")
 
-            # 目录尚未初始化 → 先 init
+            tree = _core.scan_folder_tree(comp_dir, strict=False)
+            if not tree:
+                return self._json({
+                    "ok": False, "code": "E_NO_TREE",
+                    "error": (f"比赛/{comp_name} 下没有找到「分类/题目」两级目录"),
+                    "hint": "结构：比赛/<比赛>/<分类>/<题目>/，分类用 crypto/pwn/web/reverse/"
+                            "forensics/misc/ai（或 密码/逆向/杂项…），题目目录里放附件"}, 400)
+
             cfg_path = comp_dir / "competition.json"
             if not cfg_path.exists():
                 r = run_script([_core.SCRIPTS_DIR / "competition.py", "init", comp_dir,
-                                "--name", comp_name, "--scope", "文件夹扫描导入"])
+                                "--name", comp_name, "--scope", "文件夹导入"])
                 if r.get("exit") != 0:
                     return self._json({"ok": False,
-                                       "error": f"init 失败：{r.get('stderr', '')[-150:]}"})
+                                       "error": f"init 失败：{(r.get('stderr') or '')[-150:]}"})
+            cfg = _core.read_json(cfg_path, {}) or {}
+            names = {str(c.get("name") or "") for c in cfg.get("challenges", [])}
+            slugs = {str(c.get("slug") or "") for c in cfg.get("challenges", [])}
 
-            # 扫描二级=分类/三级=题目
+            import inbox_import as _ii   # scripts/ 已在 sys.path：复用题面读取规则
             registered = skipped = 0
-            errors = []
-            for cat_dir in sorted(comp_dir.iterdir()):
-                if not cat_dir.is_dir() or cat_dir.name.startswith((".", "_")):
-                    continue
-                if cat_dir.name in ("cases", "artifacts", "docs", "env", "scratch", "比赛文档"):
-                    continue
-                category = cat_dir.name.lower()
-                if category not in ("crypto", "pwn", "web", "reverse", "misc", "forensics", "ai"):
-                    category = "misc"
-                for chall_dir in sorted(cat_dir.iterdir()):
-                    if not chall_dir.is_dir() or chall_dir.name.startswith((".", "_")):
+            artifacts_total = 0
+            errors: list[str] = []
+            imported: list[dict] = []
+            for cat in tree:
+                for ch in cat["challenges"]:
+                    name, path = ch["name"], ch["path"]
+                    if name in names:
+                        skipped += 1
                         continue
-                    chall_name = chall_dir.name
-                    # 注册题目
-                    r = run_script([
-                        _core.SCRIPTS_DIR / "competition.py", "add-challenge", comp_dir,
-                        "--name", chall_name, "--category", category,
-                        "--slug", chall_name.replace(" ", "_").lower()[:40]])
-                    if r.get("exit") == 0:
-                        registered += 1
-                    else:
-                        err = (r.get("stderr") or r.get("stdout") or "")[-80:]
-                        if "already exists" in err or "已存在" in err:
+                    slug = _core.make_slug(name, taken=slugs)
+                    argv = [_core.SCRIPTS_DIR / "competition.py", "add-challenge", comp_dir,
+                            "--name", name, "--category", cat["category"], "--slug", slug]
+                    desc = _ii.read_desc(path)
+                    if desc:
+                        argv += ["--description", desc]
+                    r = run_script(argv)
+                    if r.get("exit") != 0:
+                        err = (r.get("stderr") or r.get("stdout") or "").strip()[-160:]
+                        # competition.py 的原话是 "challenge slug already registered"
+                        if "already registered" in err or "already exists" in err or "已存在" in err:
                             skipped += 1
-                        else:
-                            errors.append(f"{category}/{chall_name}: {err}")
-            # 失效视图缓存
+                            continue
+                        errors.append(f"{cat['category']}/{name}: {err}")
+                        continue
+                    slugs.add(slug)
+                    names.add(name)
+                    case_dir = comp_dir / "cases" / slug
+                    if not (case_dir / "case.json").exists():
+                        run_script([_core.SCRIPTS_DIR / "case_manager.py", "init", case_dir,
+                                    "--name", name, "--category", cat["category"]])
+                    n_art = 0
+                    for f in sorted(p for p in path.rglob("*") if p.is_file()):
+                        if f.name.lower() in _ii.DESC_FILES or f.name.startswith("."):
+                            continue
+                        rr = run_script([_core.SCRIPTS_DIR / "case_manager.py", "artifact-add",
+                                         case_dir, "--file", str(f), "--source", "folder-import"])
+                        if rr.get("exit") == 0:
+                            n_art += 1
+                    artifacts_total += n_art
+                    registered += 1
+                    imported.append({"slug": slug, "name": name,
+                                     "category": cat["category"], "artifacts": n_art})
+                    if len(errors) >= 20:
+                        break
             for key in [k for k in _core._VIEW_CACHE if comp_name in k]:
                 _core._VIEW_CACHE.pop(key, None)
-            return self._json({"ok": True, "competition": comp_name,
-                              "registered": registered, "skipped": skipped,
-                              "errors": errors[:5]})
+            return self._json({"ok": not errors or bool(registered),
+                               "competition": comp_name, "dir": comp_name,
+                               "registered": registered, "skipped": skipped,
+                               "artifacts": artifacts_total,
+                               "imported": imported[:50], "errors": errors[:5]})
         except Exception as exc:  # noqa: BLE001
             return self._error(500, f"scan-folder: {type(exc).__name__}: {exc}")
-
     def agent_gw_env(self):
         """R192：题目容器环境——协作 AI 在统一环境里解题（不再自行装环境）。
 
@@ -1528,7 +1776,10 @@ class RoutesMixin:
                 return self._error(400, "slug 与 action 必填", code="E_INVALID")
             comp = _core.resolve_competition(str(body.get("dir") or "")) if body.get("dir") else None
             if comp is None:
-                comp = _core.resolve_competition(_core.RUNTIME.get("competition", ""))                     or _core.list_competitions()[0]["dir"] if _core.list_competitions() else None
+                # 未带 dir：按 slug 反查所属比赛（默认比赛优先）。此前读的是不存在的
+                # RUNTIME["competition"]，回退值又是 str 而非 Path，is_dir() 直接 500——
+                # 照提示词接入、不带 dir 的 AI 全都开不了环境。
+                comp = _core.find_competition_for_slug(slug)
             if comp is None or not comp.is_dir():
                 return self._error(404, "unknown competition", code="E_UNKNOWN_COMP")
             view = _core.competition_view(comp)
@@ -1575,63 +1826,42 @@ class RoutesMixin:
             return self._error(500, f"env: {type(exc).__name__}: {exc}")
 
     def agent_gw_invite(self):
-        """R183：邀请 AI 提示词——真实地址/入网码/当前比赛自动填充，可直接复制给任何 AI。"""
+        """介入提示词（wb_gateway.invite_prompt 唯一模板）——地址/入网码/当前比赛自动填好。
+
+        内容含入网码，仅管理员可取。此前 POST 分支排在鉴权之前分发、函数内又没有任何
+        校验：局域网里任何人不登录就能把入网码拿走，再自助 join 拿到 agent 密钥。
+        """
+        if not _admin_ok(self.headers):
+            return self._admin_denied("获取介入提示词 ")
         qs = {k: v[0] for k, v in urllib.parse.parse_qs(
             urllib.parse.urlparse(self.path).query).items()}
-        urls = _core.local_urls(_core.RUNTIME.get("port", 8787)) or ["http://127.0.0.1:8787/"]
-        base = urls[0].rstrip("/")
-        token = wb_gateway.read_join_token(_core.ROOT) or "<入网已关闭：POST /api/agent-gw/join-token {\"rotate\":true} 先开启>"
-        comp_dir = (qs.get("dir") or "").strip() or "<比赛目录名>"
-        q = "'"
-        lines = [
-            "你是 CTF 工作台的协作 agent。网关地址（任选一个能通的）：",
-            *[f"  {u}" for u in urls],
-            "",
-            "■ 1. 入网（拿你自己的 agw_ 密钥，只显示一次）",
-            f'curl -s -X POST {base}/api/agent-gw/join -H "Content-Type: application/json" -H "X-Join-Token: {token}" -d {q}{{"name":"你的名字","label":"你的专长"}}{q}',
-            '→ 返回 {"agent_key":"agw_...","agent":{"tag":"AI2",...}}',
-            '之后所有请求都带 -H "X-Agent-Key: agw_..."',
-            "",
-            "■ 2. 打标签 / 心跳（每 5 分钟）",
-            f'curl -s -X POST {base}/api/agent-gw/label -H "X-Agent-Key: agw_..." -H "Content-Type: application/json" -d {q}{{"label":"主攻 Web","note":"当前思路一句话","capabilities":["web"]}}{q}',
-            f'curl -s -X POST {base}/api/agent-gw/heartbeat -H "X-Agent-Key: agw_..." -H "Content-Type: application/json" -d {q}{{"status":"working","current_slug":"<slug>"}}{q}',
-            "（中文请用 UTF-8 文件方式发，别从 GBK 终端直接敲）",
-            "",
-            "■ 2.5 自检（key 是否有效 / 我的认领与剩余时间）",
-            f'curl -s {base}/api/agent-gw/whoami -H "X-Agent-Key: agw_..."',
-            "",
-            "■ 3. 领题（按优先级自动分配 + 认领，TTL 45 分钟）",
-            "先看有什么题（只读，绝不占题）：",
-            f'curl -s "{base}/api/agent-gw/challenges?dir={comp_dir}" -H "X-Agent-Key: agw_..."',
-            "试分配（不认领）：dispatch 加 &dry_run=1；协作事件流：GET /api/agent-gw/events?since=0",
-            f'curl -s "{base}/api/agent-gw/dispatch?dir={comp_dir}" -H "X-Agent-Key: agw_..."',
-            "→ assignment.prompt = 题面 + 上下文 + 前任交接简报",
-            f'同题共解（多 AI 各走各的方向）：curl -s -X POST {base}/api/agent-gw/claim -H "X-Agent-Key: agw_..." -d {q}{{"slug":"<slug>","co":true}}{q}',
-            "",
-            "■ 4. 写解题过程（身份自动归属，题目子看板按你分列、思维导图按你分支）",
-            f'curl -s -X POST {base}/api/action -H "X-Agent-Key: agw_..." -H "Content-Type: application/json" -d {q}{{"action":"case.attempt","params":{{"dir":"{comp_dir}","case_dir":"cases/<slug>","hypothesis":"quick","action":"做了什么","result":"结果如何","outcome":"success|partial|failure|error"}}}}{q}',
-            "同级动作：case.hypothesis（登记解题方向）/ case.finding（证据）/ case.candidate_add（flag 候选登记）",
-            "",
-            "■ 3.5 题目容器环境（推荐：在统一环境里解题，勿自行 pip/apt 装环境）",
-            f'开环境：curl -s -X POST {base}/api/agent-gw/env -H "X-Agent-Key: agw_..." -d {q}{{"slug":"<slug>","action":"open"}}{q}',
-            f'执行：… -d {q}{{"slug":"<slug>","action":"exec","cmd":"python3 solve.py"}}{q}（工作目录 /workspace=case，产物落 /workspace/work/）',
-            "续期/关闭：action renew / close；状态：GET /api/env/status?dir=<比赛>",
-            "",
-            "■ 5. 交接 / 换题",
-            f'curl -s -X POST {base}/api/agent-gw/handoff -H "X-Agent-Key: agw_..." -H "Content-Type: application/json" -d {q}{{"slug":"<slug>","summary":"阶段结论","findings":["关键线索"]}}{q}',
-            "",
-            "■ 规则",
-            "- 同题可多人共解（claim 带 co:true）：只写自己路线的记录，从别人的结论上接力而不是推翻",
-            "- 密钥别贴进聊天；名册 GET /api/agent-gw/directory；全量 API 见 GET /api/help",
-        ]
-        body = ("\n".join(lines)).encode("utf-8")
+        port = _core.RUNTIME.get("port", 8787)
+        exposed = bool(_core.RUNTIME.get("exposed"))
+        urls = list(_core.local_urls(port)) if exposed else [f"http://127.0.0.1:{port}/"]
+        # 接入地址必须是对方机器能访问到的：取用户选定/推荐网卡地址。
+        # 此前取 urls[0]（永远是 127.0.0.1）——发给另一台机器的 AI 等于让它连自己。
+        base = (_core.effective_base_url(urls, _core.ROOT) if exposed else urls[0]).rstrip("/")
+        others = [u.rstrip("/") for u in urls
+                  if not re.search(r"//127\.0\.0\.1|//localhost|//\[::1\]", u) and u.rstrip("/") != base]
+        token = wb_gateway.read_join_token(_core.ROOT) or \
+            "<入网已关闭：请工作台持有者在 AI 看板「接入」页生成入网码>"
+        dir_name = ((qs.get("dir") or "").strip()
+                    or str(_core.RUNTIME.get("default_dir") or "")
+                    or _core.select_default_competition(_core.list_competitions()))
+        text = wb_gateway.invite_prompt(base, token, dir_name=dir_name, alt_urls=others)
+        if not exposed:
+            text = ("⚠ 当前工作台只监听 127.0.0.1，其他机器连不上。"
+                    "请先在 AI 看板「接入」页开启局域网共享，再把本提示词发出去。\n\n") + text
+        body = text.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self._security_headers()
         self.end_headers()
-        self.wfile.write(body)
-
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
     def agent_gw_claim(self):
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -1699,7 +1929,7 @@ class RoutesMixin:
             if not _check_origin(self.headers):
                 return self._error(403, "跨来源请求被拒绝", code="E_BAD_ORIGIN")
             if not _admin_ok(self.headers):
-                return self._error(401, "吊销 agent 需要管理员令牌", code="E_ADMIN_REQUIRED")
+                return self._admin_denied("吊销 agent ")
             body = self._body()
             return self._json(wb_gateway.revoke(_core.ROOT, str(body.get("agent_id") or "")))
         except ValueError as exc:
@@ -1707,6 +1937,9 @@ class RoutesMixin:
 
     def do_POST(self):
         self._track_client()
+        self._slide_session()
+        self._raw_cache = None       # keep-alive 连接复用同一 handler：逐请求重置
+        self._agent = None
         if _core.RUNTIME.get("verbose"):
             print(f"{self.command} {self._redact(self.path)}", file=sys.stderr, flush=True)
         parsed = urllib.parse.urlparse(self.path)
@@ -1716,6 +1949,19 @@ class RoutesMixin:
         # /api/auth/exchange：必须在 _authorized 与 Origin 检查之前（该路由只接受裸 token）
         if parsed.path == "/api/auth/exchange":
             return self.auth_exchange(qs)
+        if parsed.path == "/api/auth/local":
+            return self.auth_local()
+        # CSRF 防护对所有写路由生效（此前只管 /api/action 一段，share / env / scan-folder 等
+        # 靠 cookie 鉴权的路由漏在外面）。Agent 客户端不带 Origin，自动放行。
+        if not _check_origin(self.headers):
+            return self._error(403, "跨来源请求被拒绝（Origin 不在本机白名单）",
+                               code="E_BAD_ORIGIN",
+                               hint=f"浏览器请求 Origin 必须是本机源：{', '.join(_local_origins())}")
+        # agent key 的写权限按角色收口（管理员/队员会话不受影响）
+        if self._agent_key().startswith(wb_gateway.KEY_PREFIX):
+            denied = self._agent_write_denied(parsed.path)
+            if denied is not None:
+                return denied
         if parsed.path == "/api/agent-gw/register":
             return self.agent_gw_register()
         if parsed.path == "/api/agent-gw/join":
@@ -1744,16 +1990,10 @@ class RoutesMixin:
             return self.share_toggle(qs)
         if parsed.path == "/api/share/base-url":
             return self.share_base_url()
-        if not _check_origin(self.headers):
-            return self._error(403, "跨来源请求被拒绝（Origin 不在本机白名单）",
-                               code="E_BAD_ORIGIN",
-                               hint=f"浏览器请求 Origin 必须是本机源：{', '.join(_local_origins())}")
         if parsed.path.startswith("/api/") and not _authorized(self.headers, qs, parsed.path):
             return self._error(401, "需要会话凭证；先 POST /api/auth/exchange 换 session（或浏览器打开页面登录）",
                                code="E_AUTH_REQUIRED",
                                hint="Authorization: Bearer <session> 或 Cookie: wb_session=<session>")
-        if not _check_origin(self.headers):
-            return self._error(403, "跨来源请求被拒绝（Origin 不在本机白名单）")
 
         if parsed.path == "/api/task/start":
             return self.task_start()
@@ -1785,10 +2025,17 @@ class RoutesMixin:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > _core.MAX_BODY_BYTES:
                 return self._error(400, "bad body size")
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            body = json.loads(self._raw_body().decode("utf-8"))
         except Exception as exc:
             return self._error(400, f"bad json: {exc}", code="E_BAD_JSON")
-        name = body.get("action")
+        if not isinstance(body, dict):
+            return self._error(400, "body 必须是 JSON 对象", code="E_BAD_JSON")
+        name = str(body.get("action") or "")
+        # agent key 的动作级收口（submit.live / competition.init 等仅限管理员）
+        if self._agent is not None:
+            denied = self._agent_action_denied(name)
+            if denied is not None:
+                return denied
         fn = ACTIONS.get(name)
         if fn is None:
             return self._json({"ok": False, "code": "E_UNKNOWN_ACTION",
@@ -1803,29 +2050,20 @@ class RoutesMixin:
                 return self._json({"ok": False, "code": "E_MISSING_PARAMS",
                                    "error": "missing params: " + ", ".join(missing),
                                    "missing": missing}, 400)
-        # R112-L4：agent key 调 case.* 写动作时校验认领（observer 拒写；solver 限本认领题）
-        agent_key_hdr = self.headers.get("X-Agent-Key", "")
-        if (agent_key_hdr.startswith(wb_gateway.KEY_PREFIX)
-                and name.startswith("case.")):
-            agent = wb_gateway.authenticate(_core.ROOT, agent_key_hdr)
-            if agent is None:
-                return self._error(401, "无效的 agent key", code="E_BAD_AGENT_KEY")
-            if agent.get("role") == "observer":
-                return self._error(403, "observer 角色只读", code="E_READONLY_ROLE")
+        # R112-L4：agent key 调 case.* 写动作时校验认领（solver 限本认领题；observer 已在上面整体拒绝）
+        if self._agent is not None and name.startswith("case."):
+            agent = self._agent
+            key = self._agent_key()
             params = body.get("params") or {}
             slug_for_check = (str(params.get("slug") or "")
                               or (str(params.get("case_dir") or "").split("/")[-1]))
             if slug_for_check:
-                ok, reason = wb_gateway.can_write_case(_core.ROOT, agent_key_hdr,
-                                                       slug_for_check)
+                ok, reason = wb_gateway.can_write_case(_core.ROOT, key, slug_for_check)
                 if not ok:
                     return self._error(403, reason, code="E_NOT_CLAIMED")
             # R182：agent key 写 case.* 时把身份落档（题目子看板按此分列）
-            params = body.get("params") or {}
             params.setdefault("agent", agent.get("tag") or agent.get("name") or "")
             body["params"] = params
-        if fn is None:
-            return self._error(400, f"unknown action: {name}")
         params = body.get("params") or {}
         try:
             result = fn(params)
@@ -1868,6 +2106,8 @@ def _split_changelog(text: str) -> list[dict]:
             cur["body"].append(line)
     if cur:
         sections.append(cur)
+    # 空段不展示：刚发版后顶部的 [Unreleased] 是空的，不该在更新记录里占一行还被默认展开
+    sections = [sec for sec in sections if "\n".join(sec["body"]).strip()]
     for i, sec in enumerate(sections):
         sec["body"] = "\n".join(sec["body"]).strip()
         sec["latest"] = i == 0
@@ -1883,8 +2123,9 @@ def about_payload() -> dict:
         return _ABOUT_CACHE["data"]
 
     root = Path(__file__).resolve().parents[1]
-    # 版本号从 git tag 推导——最后一个 tag + 之后 commit 数（无 git 环境回落内置）
-    version = "v0.5.0"
+    # 版本号从 git tag 推导——最后一个 tag + 之后 commit 数；
+    # 没有 git / 没有 tag 时回落 CHANGELOG 最新版本段（与启动横幅同源），不再内置字面量
+    version = ""
     tag = _git_field("describe", "--tags", "--abbrev=0", cwd=root)
     if tag:
         count = _git_field("rev-list", tag + "..HEAD", "--count", cwd=root)
@@ -1893,6 +2134,8 @@ def about_payload() -> dict:
         except ValueError:
             n = 0
         version = tag if n == 0 else f"{tag}+{n} commits"
+    if not version:
+        version = wb_banner._version() or "dev"
     build = {
         "commit": _git_field("rev-parse", "--short", "HEAD", cwd=root),
         "commit_at": _git_field("log", "-1", "--format=%cI", cwd=root),
