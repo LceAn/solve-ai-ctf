@@ -323,13 +323,29 @@ def main() -> int:
         # 回归卡死在 21 条断言后，"346 全过" 在本机根本跑不完。
         _eslint_bin = HERE / "node_modules" / "eslint" / "bin" / "eslint.js"
         if shutil.which("node") and _eslint_bin.is_file():
+            # --format json：结果在收尾一次性输出。进程跑完却卡在退出阶段时（本机安全软件
+            # 拦截 _publish/ 目录下的 node_modules 时会出现），已输出的完整结果仍然可用——
+            # 按 results 判定并如实注明，而不是把一次有效的 lint 记成失败。
+            out, rc = "", None
             try:
-                r = subprocess.run(["node", str(_eslint_bin), "static/"], cwd=HERE,
-                                   capture_output=True, text=True, timeout=120)
-                lint_ok = r.returncode == 0
-                lint_detail = (r.stdout or r.stderr or "").strip()[-400:]
-            except subprocess.TimeoutExpired:
-                lint_ok, lint_detail = False, "eslint 120s 未结束"
+                r = subprocess.run(["node", str(_eslint_bin), "static/", "--format", "json"], cwd=HERE,
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+                out, rc = r.stdout or "", r.returncode     # 0=无问题 1=有 error 2=配置/内部错误
+            except subprocess.TimeoutExpired as exc:
+                out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+                print("  note  eslint 120s 内没有自行退出——尝试采用已输出的结果")
+            try:
+                results = json.loads(out)
+            except ValueError:
+                results = None
+            lint_ok, lint_detail = False, "eslint 没有输出可解析的结果"
+            if isinstance(results, list) and (results or rc in (0, 1)):
+                n_err = sum(int(f.get("errorCount") or 0) + int(f.get("fatalErrorCount") or 0) for f in results)
+                n_warn = sum(int(f.get("warningCount") or 0) for f in results)
+                lint_ok, lint_detail = n_err == 0, f"{len(results)} 个文件，{n_err} errors / {n_warn} warnings"
+                first = next((m for f in results for m in (f.get("messages") or []) if m.get("severity") == 2), None)
+                if first:
+                    lint_detail += f"；首条：{os.path.basename(first.get('filePath') or '')}:{first.get('line')} {first.get('message')}"
             check("eslint static 0 errors (R154)", lint_ok, lint_detail)
         else:
             print("  skip  eslint static（无 node_modules，CI lint 步骤兜底）")
@@ -1909,6 +1925,10 @@ def main() -> int:
         r = _we.open_env(tmp_root, comp, case_dir, "testenv", "crypto")
         check("env open ok", r.get("ok") is True and r.get("container") == "ctfenv-testenv",
               str(r)[:150])
+        # R210：提示词让 AI 往 /workspace/work/ 写产物——真引擎实测这个目录并不存在，
+        # AI 第一次写文件就 Directory nonexistent。开环境前必须建好（= case/work/）
+        check("env open pre-creates the work dir the prompt tells agents to write to (R210)",
+              (case_dir / "work").is_dir(), str(case_dir / "work"))
         r = _we.exec_cmd(tmp_root, "testenv", "echo hi")
         check("env exec output", r.get("ok") is True and "FAKE_OUTPUT_line1" in r.get("output", ""),
               str(r)[:150])
@@ -1917,7 +1937,7 @@ def main() -> int:
               and r.get("testenv", {}).get("remaining_s", 0) > 0, str(r)[:120])
         calls = (fake_dir / "calls.log").read_text(encoding="utf-8", errors="replace")
         check("env docker args sane", "run -d --name ctfenv-testenv" in calls
-              and "ctfbox-crypto" in calls, calls[:150])
+              and "ctfbox-crypto" in calls and "--label wb.root=" in calls, calls[:150])
         r = _we.close(tmp_root, "testenv")
         check("env close", r.get("ok") is True and r.get("closed") == 1)
         _we.open_env(tmp_root, comp, case_dir, "testenv2", "pwn")
@@ -1926,6 +1946,37 @@ def main() -> int:
         (tmp_root / "workbench-data" / "env-registry.json").write_text(json.dumps(reg), encoding="utf-8")
         dead = _we.reap_expired(tmp_root)
         check("env TTL reaped", "testenv2" in dead, str(dead))
+        # R210：孤儿容器对账——带 ctfenv- 前缀却不在注册表里的：已退出的删；还在跑的只有
+        # 「标签是本数据根 + 超过最长 TTL」才删。别的实例（比如回归套件自己起的临时服务，
+        # 注册表是空的）不能把用户正在用的活环境当孤儿清掉。
+        mine = _we.root_label(tmp_root)
+        fake2 = fake_dir / "fake_docker2.py"
+        fake2.write_text(chr(10).join([
+            "import sys, pathlib, time",
+            "args = sys.argv[1:]",
+            "log = pathlib.Path(__file__).parent / 'calls2.log'",
+            "with open(log, 'a') as f: f.write(' '.join(args) + chr(10))",
+            "if args and args[0] == 'ps' and '-a' in args:",
+            "    print('ctfenv-old\\texited\\t2020-01-01 00:00:00 +0800 CST')",
+            "    print('ctfenv-fresh\\trunning\\t' + time.strftime('%Y-%m-%d %H:%M:%S +0800 CST') + '\\t" + mine + "')",
+            "    print('garbage-without-tabs')",
+            "    print('ctfenv-unlabelled\\trunning\\t2020-01-01 00:00:00 +0800 CST')",
+            "    print('ctfenv-mine\\trunning\\t2020-01-01 00:00:00 +0800 CST\\t" + mine + "')",
+            "    print('ctfenv-theirs\\trunning\\t2020-01-01 00:00:00 +0800 CST\\tother-root')",
+            "    print('ctfenv-theirs-gone\\texited\\t2026-12-01 00:00:00 +0800 CST\\tother-root')",
+        ]), encoding="utf-8")
+        _we._SWEEP["at"] = 0.0
+        _we.DOCKER_BIN = '"%s" "%s"' % (sys.executable, fake2)
+        dead = _we.reap_expired(tmp_root)
+        calls2 = (fake_dir / "calls2.log").read_text(encoding="utf-8", errors="replace")
+        removed = {ln.split()[-1] for ln in calls2.splitlines() if ln.startswith("rm -f ")}
+        check("env orphan sweep removes exited containers and its own over-TTL ones (R210)",
+              dead == [] and {"ctfenv-old", "ctfenv-mine", "ctfenv-theirs-gone"} <= removed,
+              f"removed={sorted(removed)} log={calls2[:300]}")
+        check("env orphan sweep never removes another instance's running environment (R210)",
+              not ({"ctfenv-fresh", "ctfenv-unlabelled", "ctfenv-theirs"} & removed),
+              f"removed={sorted(removed)} log={calls2[:300]}")
+        _we._SWEEP["at"] = 0.0
         _we.DOCKER_BIN = "docker"
         shutil.rmtree(fake_dir, ignore_errors=True)
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -2198,6 +2249,17 @@ def main() -> int:
         st, r = http_post_json(port, "/api/competition/scan-folder", {"name": "文件夹赛"}, headers=auth)
         check("R209 incremental import registers only the new challenge",
               r.get("registered") == 1 and r.get("skipped") == 3, str(r)[:200])
+        # R210 目录监听的服务端一半：服务运行中新建的一流目录，两个接口都要立刻看得到（无缓存）
+        (tmp / "比赛" / "监听测试" / "misc" / "新放的题").mkdir(parents=True)
+        (tmp / "比赛" / "监听测试" / "misc" / "新放的题" / "a.txt").write_text("x", encoding="utf-8")
+        st, r = http_get(port, "/api/competition/importable")
+        seen = next((x for x in r.get("importable", []) if x["dir"] == "监听测试"), None)
+        st2, lst = http_get(port, "/api/competitions")
+        check("R210 a competition folder created while the server runs shows up at once",
+              st == 200 and seen is not None and seen["count"] == 1
+              and st2 == 200 and any(c.get("dir") == "监听测试" and not c.get("configured")
+                                     for c in lst.get("competitions", [])),
+              f"{str(seen)[:120]} dirs={[c.get('dir') for c in lst.get('competitions', [])]}")
         st, r = http_post_json(port, "/api/competition/scan-folder", {"name": "aaa-empty"}, headers=auth)
         check("R209 scan-folder on a dir without category tree explains the structure",
               r.get("ok") is False and r.get("code") == "E_NO_TREE" and "分类" in r.get("hint", ""),
@@ -2421,6 +2483,16 @@ def main() -> int:
               "export function imageBadge" in env_src and "dockerStateLabel" in env_src
               and "imageBadge(st," in detail_src and "dockerStateLabel(st)" in detail_src,
               "env.js/detail.js 缺 imageBadge / dockerStateLabel")
+        # R210 目录监听：页面开着时放入新文件夹也要能发现——轮询 importable + 比赛列表，
+        # 回到页面立即补一次；横幅内容没变时不重绘；不再额外开 SSE（同主机并发连接有限）
+        check("app polls for new folders while open (R210)",
+              "setInterval(pollFolderWatch" in app_src and "visibilitychange" in app_src
+              and 'window.addEventListener("focus"' in app_src and "folderWatchBusy" in app_src
+              and boot_body.count("startFolderWatch()") == 1,
+              "app.js 缺目录监听（轮询 / visibilitychange / focus / 忙标志 / boot 启动）")
+        check("import banner skips re-render when unchanged (R210)",
+              "el.dataset.sig === sig" in app_src and "el.dataset.sig = sig" in app_src,
+              "renderImportBanner 没有「内容未变不重绘」的保护，15 秒一次会打断正在点的按钮")
         st, css_body = http_get(port, "/static/style.css")
         css_text = css_body.decode("utf-8") if isinstance(css_body, bytes) else ""
         check("style has dark theme block", '[data-theme="dark"]' in css_text)

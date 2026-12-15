@@ -1490,6 +1490,7 @@ def status_data(comp_dir: Path) -> dict:
         "problems": specs["problems"],
         "docker_ok": docker_ok,
         "docker_state": engine["state"],
+        "docker_ver": engine.get("ver", ""),      # 环境页状态条显示版本号（引擎可用时）
         "docker_hint": "" if docker_ok else engine["hint"],
         "docker_detail": engine["detail"],
         "l0": {"image": L0_TAG, "ok": docker_image_exists(L0_TAG) if docker_ok else False},

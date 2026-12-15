@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ ENV_TTL_SECONDS = 2 * 3600        # 环境默认存活 2h（比认领 45min 长�
 EXEC_TIMEOUT = 180
 EXEC_OUTPUT_MAX = 120 * 1024      # 单次返回上限 120KB
 CONTAINER_PREFIX = "ctfenv-"
+LABEL_KEY = "wb.root"           # 容器归属：创建它的 workbench 数据根（多实例 / 测试实例互不误删）
 
 DOCKER_BIN = "docker"             # 非 "docker" 时视为测试注入的假 docker（完整命令前缀）
 
@@ -95,6 +97,11 @@ def _save(root: Path, data: dict) -> None:
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(p)   # 原子替换：写到一半被读到不会得到坏 JSON
+
+
+def root_label(root: Path) -> str:
+    """数据根 → 稳定短标识，写进容器标签。路径统一小写：Windows 下大小写不同的同一目录算同一个。"""
+    return hashlib.sha1(str(Path(root).resolve()).lower().encode("utf-8")).hexdigest()[:12]
 
 
 def container_name(slug: str) -> str:
@@ -191,6 +198,13 @@ def open_env(root: Path, comp_dir: Path, case_dir: Path, slug: str,
     down = _docker_down()
     if down:
         return down
+    try:
+        # 提示词让 AI 把产物写进 /workspace/work/（= case/work/，随挂载落回本机）。
+        # 目录要先建好：真引擎实测时它并不存在，AI 第一次写文件就是 Directory nonexistent。
+        # 放在复用已有容器之前：续用的环境同样需要它（挂载的是同一个 case 目录）
+        (case_dir / "work").mkdir(exist_ok=True)
+    except OSError:
+        pass
     data = _load(root)
     env = data["envs"].get(slug)
     if env:
@@ -227,7 +241,9 @@ def open_env(root: Path, comp_dir: Path, case_dir: Path, slug: str,
     caps = ["--cap-drop", "ALL"]
     if str(category or "").lower() == "pwn":
         caps += ["--cap-add", "SYS_PTRACE"]   # 容器内 gdb 调试需要（与沙箱任务策略一致）
-    argv = ["run", "-d", "--name", container, *caps,
+    argv = ["run", "-d", "--name", container,
+            "--label", f"{LABEL_KEY}={root_label(root)}",   # 归属标记：孤儿对账据此判断「是不是我的」
+            *caps,
             "--security-opt", "no-new-privileges",
             "--memory", cfg.get("memory", "2g"), "--cpus", str(cfg.get("cpus", "2")),
             "--pids-limit", str(cfg.get("pids", 256)),
@@ -259,7 +275,8 @@ def open_env(root: Path, comp_dir: Path, case_dir: Path, slug: str,
     invalidate_ps_cache()
     return {"ok": True, "slug": slug, "container": container, "image": image,
             "workspace": "/workspace", "expires_ts": now + ENV_TTL_SECONDS,
-            "hint": "附件在 /workspace（读写），解题脚本与产物写 /workspace/work/ 会直接落回 case 目录"}
+            "hint": "/workspace 就是本题的 case 目录：附件在 /workspace/artifacts/，解题脚本与产物写 "
+                   "/workspace/work/，会直接落回本机"}
 
 
 def exec_cmd(root: Path, slug: str, cmd: str, workdir: str = "/workspace") -> dict:
@@ -315,12 +332,75 @@ def close(root: Path, slug: str) -> dict:
     return {"ok": True, "closed": 1}
 
 
+def _parse_created_at(text: str) -> float:
+    """docker ps 的 CreatedAt（如 `2026-11-22 10:00:00.123 +0800 CST`）→ 时间戳；认不出返回 0。"""
+    m = re.match(r"\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s*([+-]\d{4})", text or "")
+    if not m:
+        return 0.0
+    try:
+        from datetime import datetime
+        return datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _orphan_containers(registered: set[str], root: Path) -> list[str]:
+    """带 ctfenv- 前缀、却不在注册表里的容器里，可以安全删掉的那些。
+
+    注册表丢失、数据目录迁移、旧版本遗留都会留下这种容器（实测本机躺着一个三周前
+    退出的 ctfenv-*）。但「不在我的注册表里」不等于「没主」：同一台引擎上可能有另一个
+    工作台实例的活环境（回归套件起的临时服务注册表就是空的）。所以：
+      - 已退出 / 已死的 → 谁的都删（退出即不再使用，属主重建即可）
+      - 还在跑的 → 只有容器标签写着本数据根、且存活超过最长 TTL 才删
+    刚 docker run 完、还没来得及登记的新环境不会误伤（标签是自己的但太年轻）。
+    """
+    try:
+        r = _docker(["ps", "-a", "--filter", f"name={CONTAINER_PREFIX}",
+                     "--format", '{{.Names}}\t{{.State}}\t{{.CreatedAt}}\t{{.Label "' + LABEL_KEY + '"}}'],
+                    timeout=20)
+    except Exception:  # noqa: BLE001  引擎刚关 / 超时：这一轮不动
+        return []
+    if r.returncode != 0:
+        return []
+    mine = root_label(root)
+    out = []
+    for ln in (r.stdout or "").splitlines():
+        parts = ln.split("\t")
+        name = parts[0].strip()
+        if len(parts) < 3 or not name.startswith(CONTAINER_PREFIX) or name in registered:
+            continue
+        state = parts[1].strip().lower()
+        created = _parse_created_at(parts[2])
+        owner = parts[3].strip() if len(parts) > 3 else ""
+        if state in ("exited", "dead"):
+            out.append(name)
+        elif (owner == mine and state not in ("created", "paused") and created
+              and time.time() - created > ENV_TTL_SECONDS + 600):
+            out.append(name)
+    return out
+
+
+_SWEEP = {"at": 0.0}       # 孤儿对账最多每 10 分钟跑一次：不急，没必要每 30 秒多敲一次 docker
+
+
 def reap_expired(root: Path) -> list[str]:
-    """TTL 回收（watchdog 周期调用）。"""
+    """TTL 回收（watchdog 周期调用）+ 孤儿容器对账。返回被回收的 slug。"""
     data = _load(root)
     now = time.time()
     dead = [s for s, e in data.get("envs", {}).items()
             if float(e.get("expires_ts", 0)) < now]
     for s in dead:
         close(root, s)
+    if now - _SWEEP["at"] < 600:
+        return dead
+    _SWEEP["at"] = now
+    orphans = _orphan_containers({str(e.get("container") or "") for e in data.get("envs", {}).values()}, root)
+    for name in orphans:
+        try:
+            _docker(["rm", "-f", name], timeout=30)
+        except Exception:  # noqa: BLE001
+            continue
+        print(f"[env] 清理孤儿容器 {name}（不在注册表里）", file=sys.stderr)
+    if orphans:
+        invalidate_ps_cache()
     return dead

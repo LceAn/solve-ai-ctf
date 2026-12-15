@@ -733,7 +733,7 @@ def _env_hint(root: Path, comp_dir: Path, slug: str) -> str:
                 + str(est.get("remaining_s", 0) // 60) + " 分钟（action:renew 续期）")
     return (nl + nl + "# 🖥️ 解题环境（推荐）" + nl
             + "POST /api/agent-gw/env " + body({"slug": slug, "action": "open"})
-            + " 开本题容器（按题型带工具链镜像，附件已挂 /workspace）" + nl
+            + " 开本题容器（按题型带工具链镜像；附件在 /workspace/artifacts/，产物写 /workspace/work/）" + nl
             + "再逐条 exec 命令解题。避免在自己环境里装工具包。")
 
 
@@ -1004,7 +1004,7 @@ def invite_prompt(base_url: str, join_token: str, dir_name: str = "",
         f"curl -s -X POST {api}agent-gw/env {hdr} "
         f"-d {js({'dir': d_raw, 'slug': '<slug>', 'action': 'open'})}",
         "   镜像按题型自动选（crypto / pwn / web / reverse / forensics / misc / ai）；"
-        "/workspace 就是这道题的 case 目录，附件已在里面，产物写 /workspace/work/",
+        "/workspace 就是这道题的 case 目录：附件在 /workspace/artifacts/，产物写 /workspace/work/",
         f"curl -s -X POST {api}agent-gw/env {hdr} "
         f"-d {js({'dir': d_raw, 'slug': '<slug>', 'action': 'exec', 'cmd': 'python3 solve.py'})}",
         "   action 还可取 renew（续期）/ close（关闭）/ status；环境闲置 2 小时自动回收",

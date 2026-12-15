@@ -1626,7 +1626,8 @@ class RoutesMixin:
           - 未初始化的目录：整场可导入 → {dir, initialized: false, categories, count}
           - 已初始化的比赛：分类目录里新出现的题目 → {dir, initialized: true, pending, count}
         前端据此在总览顶部给出「一键导入」横幅——用户在文件管理器里建好
-        比赛/比赛/分类/题目/ 目录树后，刷新页面就能看到入口，不必手输目录名。
+        比赛/比赛/分类/题目/ 目录树后就能看到入口，不必手输目录名。
+        R210：前端每 15 秒轮询一次（回到页面立即补一次），页面开着也能发现新目录。
         """
         out = []
         if not _core.COMPETITIONS_DIR.is_dir():

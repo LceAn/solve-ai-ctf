@@ -24,6 +24,7 @@ import { renderLeaderboard } from "./views/leaderboard.js";
 import { renderConnections } from "./views/connections.js";
 import { renderResources } from "./views/resources.js";
 import { renderEnv } from "./views/env.js";
+import { compSelectHtml, runFolderWatchPoll } from "./folder-watch.js";
 
 /* ---------------- 新建比赛 / 文件夹导入 ---------------- */
 // 两个子页签：空白比赛（Web 表单）与从文件夹导入（比赛/<比赛>/<分类>/<题目>/ 目录树）
@@ -120,13 +121,14 @@ export function openNewCompModal() {
   };
 }
 
-/* 文件夹导入横幅：比赛/ 下有「分类/题目」目录树尚未导入时，页面顶部给一键入口
- * （用户在文件管理器里建好目录后刷新页面即可看到，不必再去新建弹窗里手输目录名） */
+/* 文件夹导入横幅：比赛/ 下有「分类/题目」目录树尚未导入时，页面顶部给一键入口。
+ * startFolderWatch() 每 15 秒刷新一次——内容没变时不重绘，免得打断正在点的按钮 */
 export function renderImportBanner(items) {
   const el = document.getElementById("importBanner");
   if (!el) return;
   const sig = items.map((x) => `${x.dir}:${x.count}`).join("|");
-  if (!items.length || sessionStorage.getItem("wb.importDismissed") === sig) { el.hidden = true; return; }
+  if (!items.length || sessionStorage.getItem("wb.importDismissed") === sig) { el.hidden = true; el.dataset.sig = ""; return; }
+  if (!el.hidden && el.dataset.sig === sig) return;
   const cats = (c) => Object.entries(c || {}).map(([k, n]) => `${esc(k)} ${n}`).join(" · ");
   el.innerHTML = `
     <span class="ib-icon" aria-hidden="true">📁</span>
@@ -139,6 +141,7 @@ export function renderImportBanner(items) {
     </div>
     <button class="ib-close" aria-label="暂不提示" title="暂不提示">×</button>`;
   el.hidden = false;
+  el.dataset.sig = sig;
   el.querySelector(".ib-close").onclick = () => {
     sessionStorage.setItem("wb.importDismissed", sig);
     el.hidden = true;
@@ -325,6 +328,41 @@ function initTheme() {
 // 主题在 module 顶层立即应用（比 boot 早，缩短 light 用户从 dark 到 light 的闪烁）
 initTheme();
 
+/* ---------------- 目录监听 ---------------- */
+// 页面开着时往 比赛/ 里放了新的「分类/题目」目录，不必刷新页面——回到页面或 15 秒内
+// 横幅自动出现，新出现的一流目录同步补进下拉。逻辑在 folder-watch.js（纯函数，有单测）。
+// 用轮询而不是再开一条 SSE：浏览器对同一主机最多 6 条并发连接，事件流已占一条。
+const FOLDER_WATCH_MS = 15000;
+let folderWatchBusy = false;
+
+async function pollFolderWatch() {
+  if (folderWatchBusy || document.hidden) return;   // 后台标签页不轮询，回到页面时立即补一次
+  folderWatchBusy = true;
+  try {
+    await runFolderWatchPoll({
+      fetchAll: () => Promise.all([api("/api/competitions"), api("/api/competition/importable")]),
+      current: () => S.competitions || [],
+      onChange: (competitions) => {
+        S.competitions = competitions;
+        const sel = $("#compSelect");
+        if (sel) {
+          sel.innerHTML = compSelectHtml(competitions, esc);
+          if (S.dir && competitions.some((c) => c.dir === S.dir)) sel.value = S.dir;
+        }
+      },
+      onImportable: (items) => renderImportBanner(items),
+    });
+  } catch { /* 服务暂不可用：下一轮再试 */ }
+  folderWatchBusy = false;
+}
+
+function startFolderWatch() {
+  pollFolderWatch();
+  setInterval(pollFolderWatch, FOLDER_WATCH_MS);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollFolderWatch(); });
+  window.addEventListener("focus", () => pollFolderWatch());
+}
+
 async function boot() {
   // theme-init.js 的启动看门狗据此判定「模块已跑起来」——必须排在第一个 await 之前
   document.documentElement.dataset.wbBooted = "1";
@@ -333,16 +371,7 @@ async function boot() {
   const competitions = catalog.competitions || [];
   S.competitions = competitions;
   const sel = $("#compSelect");
-  // R59-G3：下拉分组——已初始化 / 未初始化分组展示
-  const conf = competitions.filter((c) => c.configured);
-  const unconf = competitions.filter((c) => !c.configured);
-  sel.innerHTML =
-    (conf.length ? `<optgroup label="已初始化">${conf.map((c) =>
-      `<option value="${esc(c.dir)}">${esc(c.name)}</option>`).join("")}</optgroup>` : "")
-    + (unconf.length ? `<optgroup label="未初始化">${unconf.map((c) =>
-      `<option value="${esc(c.dir)}">${esc(c.name)}</option>`).join("")}</optgroup>` : "")
-    + (competitions.length ? "" : "<option value=''>（比赛/ 目录为空）</option>")
-    + `<optgroup label="操作"><option value="__new__">＋ 新建比赛…</option></optgroup>`;
+  sel.innerHTML = compSelectHtml(competitions, esc);
   // R203：左下角版本号（来自 /api/about，与服务端一致）
   const aboutBtn = document.getElementById("footAbout");
   if (aboutBtn) aboutBtn.onclick = () => showAboutModal();
@@ -415,9 +444,7 @@ async function boot() {
   }
   refreshShareUi();
   window.addEventListener("wb-share-changed", refreshShareUi);
-  // 文件夹导入提示（比赛/ 下尚未导入的「分类/题目」目录树）
-  api("/api/competition/importable").then((d) => renderImportBanner(d.importable || []))
-    .catch(() => {});
+  startFolderWatch();   // 文件夹导入提示 + 目录监听（比赛/ 下尚未导入的「分类/题目」目录树）
 
   $$("#tabs button").forEach((b) => b.onclick = () => setTab(b.dataset.tab));
   // R157：折叠状态与可用性标签同步（图标方向由 CSS 控制，不再改写文本节点）
