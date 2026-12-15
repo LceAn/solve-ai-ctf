@@ -1958,7 +1958,9 @@ def main() -> int:
             "with open(log, 'a') as f: f.write(' '.join(args) + chr(10))",
             "if args and args[0] == 'ps' and '-a' in args:",
             "    print('ctfenv-old\\texited\\t2020-01-01 00:00:00 +0800 CST')",
-            "    print('ctfenv-fresh\\trunning\\t' + time.strftime('%Y-%m-%d %H:%M:%S +0800 CST') + '\\t" + mine + "')",
+            # 「刚启动」必须真的是现在：用 UTC。此前拿本地墙钟配写死的 +0800，CI（UTC 时区）
+            # 上会被算成 8 小时前 → 当成超时孤儿清掉 → 断言失败（v0.6.1 的 CI 因此变红）
+            "    print('ctfenv-fresh\\trunning\\t' + time.strftime('%Y-%m-%d %H:%M:%S +0000 UTC', time.gmtime()) + '\\t" + mine + "')",
             "    print('garbage-without-tabs')",
             "    print('ctfenv-unlabelled\\trunning\\t2020-01-01 00:00:00 +0800 CST')",
             "    print('ctfenv-mine\\trunning\\t2020-01-01 00:00:00 +0800 CST\\t" + mine + "')",
