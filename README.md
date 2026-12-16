@@ -67,6 +67,8 @@ python 启动工作台.py --competition "比赛/xxx"      # 指定比赛目录
 python 启动工作台.py --agent-cmd "python -u {solver_dir}/your_solver.py {prompt_file}"
 python 启动工作台.py --host 0.0.0.0 --token <TOKEN>  # 局域网/Tailscale 共享
 python 启动工作台.py --lan                           # 共享 + 常驻令牌 + 其他 AI 自助入网
+# 共享模式下：在跑 server 的这台机器上打开页面 = 自动管理员，不用粘贴令牌；
+#             其他设备在「AI 看板 → 接入」里粘贴一次令牌即可（之后自动续期）
 
 # 首次体验任务链路：运行任务页 → 「运行演示 Agent」（无需 --agent-cmd）
 ```
@@ -87,6 +89,29 @@ python workbench/flag_hunter.py 比赛/xxx
 ```
 
 平台令牌只放环境变量（如 `CTF_TOKEN`），绝不写入文件。
+
+<details>
+<summary><b>按文件夹建赛（不碰命令行：建目录 → 丢附件 → 页面点一下）</b></summary>
+
+在文件管理器里按这个结构建好目录，把题目附件丢进各自的题目文件夹：
+
+```
+比赛/
+└─ 261116 练习赛/        ← 一级 = 比赛
+   ├─ crypto/            ← 二级 = 分类（中英文都认：crypto / 密码、reverse / 逆向、
+   │  └─ RSA小白题/      ←   misc / 杂项、forensics / 取证、web、pwn、ai）
+   │     ├─ task.py      # 附件
+   │     └─ 题面.md      # README.md / 题面.md 自动作为题面
+   └─ web/
+      └─ SQL注入题/      ← 三级 = 题目（题名可用中文）
+```
+
+工作台页面开着就行：放好后不用刷新，回到页面或十几秒内顶部自动出现「导入为比赛」横幅，
+点一下完成 注册题目 → 建 case → 附件 sha256 入库。原文件保持原位；重复导入只导新题，
+已建好的比赛里新增题目文件夹同样会提示「导入新增题目」。题名会自动转成 ASCII slug
+（`RSA小白题 → rsa_f99f3d`），容器环境靠它命名。
+
+</details>
 
 <details>
 <summary><b>BUUCTF（buuoj.cn）开箱即用</b></summary>
@@ -145,7 +170,8 @@ docker build -f misc/Dockerfile -t ctfbox-misc:0.1.0 .
 ```bash
 # 双击 启动工作台-共享.bat（等价于下面的命令）
 python 启动工作台.py --lan
-# 启动横幅会打印：局域网地址 / 入网码 wbj_… / 管理员令牌（浏览器首次打开时粘贴）
+# 启动横幅会打印：局域网地址 / 入网码 wbj_… / 管理员令牌
+# 在这台机器上打开浏览器 = 自动管理员；其他设备在「AI 看板 → 接入」里粘贴一次令牌
 ```
 
 ```bash
