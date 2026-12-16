@@ -54,7 +54,7 @@ def _locked(fn):
 
 
 AGENT_STATUSES = ("working", "thinking", "idle")   # AG-06：心跳状态白名单
-CONTRACT_VERSION = "1.1"                              # AG-17：契约版本
+CONTRACT_VERSION = "1.2"                              # AG-17：契约版本（R211：补 label / env，纯新增）
 FLAG_MASK_RE = __import__("re").compile("(?i)(flag|ctf|hkcert|dasctf)" + chr(123) + "[^}]{2,120}" + chr(125))
 
 
@@ -403,7 +403,11 @@ def register(root: Path, name: str, capabilities: list[str], role: str = "",
 
 
 def contract_payload() -> dict:
-    """AG-17：契约独立可取（版本 + 端点清单），改契约后 agent 可自查过期。"""
+    """AG-17：契约独立可取（版本 + 端点清单），改契约后 agent 可自查过期。
+
+    R211：补上此前漏登记的 label 与 env（题目容器环境，R192 起就有）——agent 对照契约
+    找端点时找不到容器环境；版本号随之 1.1 → 1.2（纯新增，向后兼容）。
+    """
     return {"version": CONTRACT_VERSION,
             "endpoints": {
                 "GET  /api/agent-gw/hello": "零认证发现端点（自举入口）",
@@ -413,8 +417,12 @@ def contract_payload() -> dict:
                 "GET  /api/agent-gw/dispatch?dir=&dry_run=1": "试分配（不认领）；不带 dry_run 即认领",
                 "POST /api/agent-gw/claim": "{slug, co?}——co:true 同题共解",
                 "POST /api/agent-gw/heartbeat": "{status?∈working|thinking|idle, current_slug?(null=清空), note?}",
+                "POST /api/agent-gw/label": "{label?, note?, role?, capabilities[]}",
                 "POST /api/agent-gw/handoff": "{slug, summary, findings[]}——自动复位状态",
                 "POST /api/agent-gw/release": "{slug?}",
+                "POST /api/agent-gw/env": "{dir?, slug, action: open|exec|renew|close|status, cmd?, workdir?}"
+                                         "——题目容器环境：/workspace 即 case 目录（附件 artifacts/，产物 work/），"
+                                         "闲置 2h 回收",
                 "GET  /api/agent-gw/events?since=": "协作事件流（增量）",
                 "GET  /api/agent-gw/directory": "名册（需 agent key）",
             },

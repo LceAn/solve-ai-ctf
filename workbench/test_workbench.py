@@ -1937,7 +1937,9 @@ def main() -> int:
               and r.get("testenv", {}).get("remaining_s", 0) > 0, str(r)[:120])
         calls = (fake_dir / "calls.log").read_text(encoding="utf-8", errors="replace")
         check("env docker args sane", "run -d --name ctfenv-testenv" in calls
-              and "ctfbox-crypto" in calls and "--label wb.root=" in calls, calls[:150])
+              and "ctfbox-crypto" in calls and "--label wb.root=" in calls
+              and ":/workspace/CLAUDE.md:ro" in calls and ":/workspace/AGENTS.md:ro" in calls
+              and ":/workspace/.claude/skills:ro" in calls, calls[:150])
         r = _we.close(tmp_root, "testenv")
         check("env close", r.get("ok") is True and r.get("closed") == 1)
         _we.open_env(tmp_root, comp, case_dir, "testenv2", "pwn")
@@ -2495,6 +2497,52 @@ def main() -> int:
         check("import banner skips re-render when unchanged (R210)",
               "el.dataset.sig === sig" in app_src and "el.dataset.sig = sig" in app_src,
               "renderImportBanner 没有「内容未变不重绘」的保护，15 秒一次会打断正在点的按钮")
+
+        print("== R211：接口自助说明 / 协作契约 / 约束层挂载 ==")
+        import wb_routes as _wr
+        import wb_gateway as _wg
+        help_doc = json.dumps(_wr.API_HELP, ensure_ascii=False)
+        # 此前描述写着「配置 --token 后需带 Authorization: Bearer <token>」——照它调用 /api/action
+        # 只会得到 401（裸令牌只在 exchange 接口出现）；容器环境 / dispatch / whoami 也不在清单里
+        check("R211 api help describes the real auth model",
+              "Bearer <token>" not in _wr.API_HELP["description"]
+              and "/api/auth/exchange" in help_doc and "/api/auth/local" in help_doc
+              and "auth" in _wr.API_HELP and "agent_workflow" in _wr.API_HELP,
+              _wr.API_HELP["description"][:120])
+        routes_src = (HERE / "wb_routes.py").read_text(encoding="utf-8")
+        gw_routes = sorted(set(re.findall(r'"(/api/agent-gw/[a-z\-]+)', routes_src)))
+        undocumented = [p for p in gw_routes if p not in help_doc]
+        check("R211 every agent-gw route is documented in /api/help", not undocumented,
+              f"未登记: {undocumented}")
+        documented = set(re.findall(r"/api/[a-z\-]+(?:/[a-z\-]+)?", help_doc))
+        phantom = sorted(p for p in documented if f'"{p}' not in routes_src)
+        check("R211 api help does not advertise routes that do not exist", not phantom,
+              f"文档里有、路由里没有: {phantom}")
+        contract = _wg.contract_payload()
+        check("R211 agent contract lists label and the container env endpoint",
+              any("agent-gw/env" in k for k in contract["endpoints"])
+              and any("agent-gw/label" in k for k in contract["endpoints"])
+              and str(contract["version"]) >= "1.2", str(list(contract["endpoints"]))[:160])
+        # 约束层：CLAUDE.md / AGENTS.md / .claude/skills 烤在镜像的 /workspace 下，但任务沙箱和
+        # 题目容器环境都把 case 目录挂到 /workspace——镜像里那份被整个盖住，红线从来到不了容器。
+        import env_builder as _envb3
+        mounts = _envb3.constraint_mounts()
+        check("R211 constraint layer is mounted at run time (files exist, both names, skills)",
+              [c for _, c in mounts] == ["/workspace/CLAUDE.md", "/workspace/AGENTS.md",
+                                         "/workspace/.claude/skills"]
+              and all(h.exists() for h, _ in mounts), str(mounts)[:200])
+        base_dir = HERE / "docker" / "base"
+        check("R211 CLAUDE.md and AGENTS.md stay identical",
+              (base_dir / "CLAUDE.md").read_bytes() == (base_dir / "AGENTS.md").read_bytes())
+        constraint_text = (base_dir / "CLAUDE.md").read_text(encoding="utf-8")
+        check("R211 constraint file describes the real workspace layout",
+              "attachments/" not in constraint_text and "就是本题的 case 目录" in constraint_text
+              and "artifacts/" in constraint_text and "work/" in constraint_text,
+              constraint_text[:200])
+        check("R211 sandbox mounts constraints after the case mount and before spec mounts",
+              0 <= routes_src.index("*envb.constraint_mount_args()") <
+              routes_src.index('for m in sel.get("mounts") or []'),
+              "挂载顺序：case 挂载 → 约束层 → spec 声明的 mounts（比赛级覆盖优先）")
         st, css_body = http_get(port, "/static/style.css")
         css_text = css_body.decode("utf-8") if isinstance(css_body, bytes) else ""
         check("style has dark theme block", '[data-theme="dark"]' in css_text)

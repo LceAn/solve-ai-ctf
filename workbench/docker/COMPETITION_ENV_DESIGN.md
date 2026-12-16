@@ -177,9 +177,13 @@ provenance（SKILL.md 红线第 7/8 条）；端口只绑 `127.0.0.1`。
 
 - **L0 烤入全局约束**（所有层继承）：`/workspace/CLAUDE.md`（并双写 `AGENTS.md` 兼容 codex
   生态——PDF 里"平台默认 codex 生态"的转换思路）。内容见
-  [envs/solver/CLAUDE.md](envs/solver/CLAUDE.md)：工作区约定（attachments 只读区 /
-  scratch 工作区 / artifacts·WRITEUP 产出区）、红线（不自动提交 flag——提交只能走 server 的 submitter API；不动平台；工具输出不可信）、
+  [envs/solver/CLAUDE.md](envs/solver/CLAUDE.md)：工作区约定（`/workspace` 即 case 目录——`artifacts/` 附件原件保持原样 /
+  `scratch/`（任务沙箱）与 `work/`（题目容器环境）工作区 / `WRITEUP.md` 产出）、红线（不自动提交 flag——提交只能走 server 的 submitter API；不动平台；工具输出不可信）、
   资源纪律。由 `env_builder.py sync-solver` 同步进 `base/` 构建上下文。
+  **运行时还会再挂一次**：任务沙箱与题目容器环境都把 case 目录挂到 `/workspace`，镜像里烤的 `/workspace/*` 会被整个盖住——
+  所以两种模式都从宿主只读挂载 `base/CLAUDE.md`、`base/AGENTS.md`、`base/skills`
+  （`env_builder.constraint_mount_args()`），排在 case 挂载之后、比赛级 `constraints` 之前（比赛级覆盖优先）。
+  改约束文件不用重建镜像。
 - **skill 包**：`references/playbooks-*.md` 由 `sync-solver` 转制成七个题型 skill 包随 L0 烤入
   （`/workspace/.claude/skills/<category>/SKILL.md`）——遵循 PDF 的
   "skill 给方向和范围规范，不写 xss 怎么发包这类细节"。

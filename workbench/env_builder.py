@@ -964,6 +964,31 @@ def docker_path(p) -> str:
     return str(p)
 
 
+def constraint_mounts() -> list[tuple[Path, str]]:
+    """约束层的运行时只读挂载：[(宿主路径, 容器路径)]。
+
+    CLAUDE.md / AGENTS.md / .claude/skills 随 L0 烤在镜像的 /workspace 下，但任务沙箱和
+    题目容器环境都会把 case 目录挂到 /workspace——镜像里的 /workspace 被整个盖住，这套
+    「工作区约定 + 红线 + 题型方法论」在真实运行时从来到不了容器里的 AI 手里。
+    改为运行时从宿主只读挂载：改文件不用重建镜像，case 目录也不会多出文件。
+    挂载要排在 case 挂载之后、spec 声明的 mounts 之前（比赛级覆盖优先）。
+    """
+    base = HERE / "docker" / "base"
+    out: list[tuple[Path, str]] = []
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        if (base / name).is_file():
+            out.append((base / name, f"/workspace/{name}"))
+    if (base / "skills").is_dir():
+        out.append((base / "skills", "/workspace/.claude/skills"))
+    return out
+
+
+def constraint_mount_args() -> list[str]:
+    """constraint_mounts() → docker run 的 -v 参数（路径按 docker_path 翻译）。"""
+    return [arg for host, container in constraint_mounts()
+            for arg in ("-v", f"{docker_path(host)}:{container}:ro")]
+
+
 def docker_available() -> bool:
     return docker_prefix() is not None
 

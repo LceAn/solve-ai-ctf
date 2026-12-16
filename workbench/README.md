@@ -56,7 +56,11 @@ python solve-ai-ctf/workbench/server.py --host 0.0.0.0 --token <自定义口令>
   类别镜像未构建时自动回落默认镜像。
 - **安全模型**（对齐 BTFly `internal/sandbox/manager.go` 并补上其留白）：
   `--cap-drop ALL` + `--security-opt no-new-privileges` + `--memory/--cpus/--pids-limit` 三限 + 容器名 `ctfwb-sbx-*` 便于对账；**默认 `--network none`**（BTFly 实际用 bridge，我们加严）；**服务端看门狗**超时强制 `docker stop`（BTFly 无任务级超时）。
-- **文件交换**：单一 bind mount 双向读写——`case 目录 ↔ /workspace`（附件进、artifacts/WRITEUP 出）、`workbench 只读 ↔ /solver`；命令模板占位符在沙箱下映射为容器内路径（`{prompt_file}`→`/workspace/scratch/agent-prompt.txt`）。容器 `--rm` 用完即清，无需 docker cp/exec。
+- **文件交换**：单一 bind mount 双向读写——`case 目录 ↔ /workspace`（附件在 `artifacts/`，产物落回 case 目录）、`workbench 只读 ↔ /solver`；命令模板占位符在沙箱下映射为容器内路径（`{prompt_file}`→`/workspace/scratch/agent-prompt.txt`）。容器 `--rm` 用完即清，无需 docker cp/exec。
+- **约束层运行时挂载**：`CLAUDE.md` / `AGENTS.md`（工作区约定 + 红线）与 `.claude/skills/`（题型方法论）从宿主**只读**挂到 `/workspace` 下。
+  它们虽然也烤在镜像里，但 case 目录的挂载会把镜像里的 `/workspace` 整个盖住——不挂回去，容器里的 AI 就看不到这套约束。
+  好处是改约束文件不用重建镜像；任务沙箱与「题目容器环境」两种模式都生效。
+  容器里的 `/workspace` 就是 case 目录：`artifacts/` 附件原件（保持原样）、`scratch/`（沙箱）/ `work/`（题目容器环境）工作区、`WRITEUP.md` 产出。
 - **构建**（首次使用前执行一次，走清华源；全家桶约 6.5GB 磁盘）：
   ```bash
   cd solve-ai-ctf/workbench/docker

@@ -1,4 +1,4 @@
-# CTF 解题沙箱工作约束（随 L0 烤入镜像，双写为 AGENTS.md 兼容 codex 生态）
+# CTF 解题沙箱工作约束（随 L0 烤入镜像、运行时再只读挂载；双写为 AGENTS.md 兼容 codex 生态）
 
 你在隔离的 Docker 沙箱里为**已授权 CTF 比赛的指定题目**工作。本文件是工作区级约束，
 宿主侧工作台（workbench server）是真正的监管方：容器无网络（或仅题目服务网）、
@@ -6,13 +6,17 @@
 
 ## 工作区约定
 
+`/workspace` 就是本题的 case 目录（由宿主工作台挂载进来，写进去的文件会落回宿主）：
+
 ```
 /workspace/
-  attachments/   附件原件——先静态分诊（file/strings/反编译），确认前不执行
-  scratch/       你的工作区：脚本、临时文件、试验输出都放这里
-  artifacts/     产出区：可复现 exploit/solve 脚本、关键中间结果
-  WRITEUP.md     关闭前补齐：根因、决定性证据、失败尝试及原因、环境版本
-  CLAUDE.md      本文件
+  artifacts/       附件原件——已登记 sha256 的证据，保持原样；先静态分诊（file/strings/反编译），确认前不执行
+  scratch/         工作区（任务沙箱模式）：脚本、临时文件、试验输出都放这里
+  work/            工作区（题目容器环境模式）：用途同上；两种模式只会出现其一
+  WRITEUP.md       关闭前补齐：根因、决定性证据、失败尝试及原因、环境版本
+  case.json        本题的案件记录——状态变更经 case_manager.py 登记，不要手改
+  CLAUDE.md        本文件（AGENTS.md 同内容）
+  .claude/skills/  题型方法论（只读）
 ```
 
 ## 红线

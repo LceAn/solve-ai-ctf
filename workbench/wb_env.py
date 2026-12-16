@@ -250,6 +250,7 @@ def open_env(root: Path, comp_dir: Path, case_dir: Path, slug: str,
             "--network", net,
             "-v", f"{envb.docker_path(case_dir)}:/workspace",
             "-v", f"{envb.docker_path(workbench_dir)}:/solver:ro",
+            *envb.constraint_mount_args(),   # 约束层盖在 case 挂载之上（镜像里烤的那份被遮住了）
             "-w", "/workspace", image, "sleep", "infinity"]
     try:
         r = _docker(argv, timeout=120)

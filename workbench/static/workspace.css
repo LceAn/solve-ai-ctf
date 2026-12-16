@@ -268,3 +268,10 @@ button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow
 .gw-big-code code { flex: 1; font-size: 14px; font-weight: 700; letter-spacing: .02em; user-select: all; overflow-wrap: anywhere; }
 .gw-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
 .gw-steps .panel { margin-bottom: 0; }
+
+/* 「快捷键与协作」弹窗：Agent 端点分组列表（R211；此前是截断到 2200 字符的原始 JSON） */
+.help-api { max-height: 60vh; overflow: auto; font-size: 12px; }
+.help-api h4 { margin: 12px 0 4px; font-size: 12.5px; }
+.help-api .help-row { display: flex; gap: 10px; padding: 4px 0; border-bottom: 1px dashed var(--border); }
+.help-api .help-row code { flex: 0 0 44%; min-width: 0; word-break: break-all; }
+.help-api .help-row span { flex: 1; min-width: 0; color: var(--muted); }

@@ -37,10 +37,21 @@ from wb_tasks import (TASKS, board_data, docker_stop_container, split_cmd_templa
 
 
 API_HELP = {
-    "description": "CTF Workbench HTTP API（多 Agent 协作接口；配置 --token 后需带 Authorization: Bearer <token>）",
+    # 鉴权描述必须与 _authorized() 一致：裸令牌只在 exchange 接口出现（O-12）。此前这里写着
+    # 「配置 --token 后需带 Authorization: Bearer <token>」，照它调用 /api/action 只会得到 401。
+    "description": "CTF Workbench HTTP API（多 Agent 协作接口）。鉴权：只读接口免登录（队员浏览模式）；"
+                   "写操作需要会话——POST /api/auth/exchange {token} 换 HttpOnly cookie（服务器本机可走 "
+                   "POST /api/auth/local 免令牌）；裸令牌只在 exchange 接口出现，其余路由不收 Bearer 令牌；"
+                   "协作 AI 用入网码 POST /api/agent-gw/join 换 agw_ 密钥，之后带 X-Agent-Key 头",
+    "auth": {
+        "POST /api/auth/exchange": "{token} → 换 HttpOnly 会话 cookie（15 分钟，随请求自动续期）",
+        "POST /api/auth/local": "服务器本机免令牌登录（只认回环连接 + 同源请求；--no-local-admin 可关闭）",
+    },
     "read": {
         "GET /api/competitions": "列出 比赛/ 下所有比赛",
         "GET /api/competition?dir=": "比赛视图（题目/case 摘要/事件/文档/枚举）",
+        "GET /api/competition/importable": "发现按文件夹组织、尚未导入的题目目录 "
+                                           "{importable[{dir, initialized, categories, count}]}",
         "GET /api/case?dir=&case_dir=": "case.json 全量 + 工作区文件树",
         "GET /api/events?dir=&limit=": "比赛事件尾部",
         "GET /api/board?dir=&hours=": "AI 看板泳道数据（题目事件 + 任务跨度）",
@@ -54,23 +65,37 @@ API_HELP = {
         "GET /api/env/registry": "读取 Docker 仓库地址（推送用；凭证只在本机 docker login）",
         "GET /api/agent-gw/directory": "Agent 网关名册（AI1/AI2… 编号 + 标签 + 状态 + 认领 + 交接）",
         "GET /api/agent-gw/hello": "零认证发现端点：服务自描述 + 入网方法 + 后续命令清单（AI 自举入口）",
+        "GET /api/agent-gw/contract": "协作契约：版本 + 端点清单 + 规则（改契约后 agent 可自查过期）",
+        "GET /api/agent-gw/whoami": "自检：身份 / 认领 / 剩余时间（X-Agent-Key 头）",
+        "GET /api/agent-gw/challenges?dir=": "只读题目列表——绝不认领（X-Agent-Key 头）",
+        "GET /api/agent-gw/dispatch?dir=&dry_run=1": "试分配（不认领）；不带 dry_run 即认领并返回解题提示词",
+        "GET /api/agent-gw/events?since=&dir=": "协作事件流（增量）",
+        "GET /api/agent-gw/invite?dir=": "介入提示词全文（含入网码；仅 admin）",
         "GET /api/agent-gw/join-info": "共享接入信息 {exposed, urls[], join_token, brief}（admin）",
         "GET /api/gateway/usage": "模型网关按任务聚合的用量报表（bytes/requests/活跃令牌）",
     },
     "write": {
-        "POST /api/action": "白名单动作（competition.init / competition.set_docs / docs.write / challenge.register / case.init / case.status / case.hypothesis / "
-                            "case.finding / case.attempt / case.scan_flags / case.candidate /  / case.candidate_add（手动登记 flag 候选）"
-                            "case.validate / case.triage / case.writeup / case.summary / "
-                            "submit.dryrun / submit.live / competition.prioritize / competition.export / "
-                            "competition.set_mode / competition.set_scoring / competition.add_team / competition.update_challenge / competition.remove_challenge / case.set_grade / achievement.check / team.list / competition.dashboard / competition.report / competition.event / selftest.run）",
+        "POST /api/action": "白名单动作（competition.init / competition.set_docs / docs.write / challenge.register / "
+                            "case.init / case.status / case.hypothesis / case.finding / case.attempt / case.scan_flags / "
+                            "case.candidate / case.candidate_add（手动登记 flag 候选） / case.validate / case.triage / "
+                            "case.writeup / case.summary / submit.dryrun / submit.live / competition.prioritize / "
+                            "competition.export / competition.set_mode / competition.set_scoring / competition.add_team / "
+                            "competition.update_challenge / competition.remove_challenge / case.set_grade / "
+                            "achievement.check / team.list / competition.dashboard / competition.report / "
+                            "competition.event / selftest.run）",
         "POST /api/task/start": "派发求解任务 {dir, slug, agent?, cmd_template?}；demo=true 可运行内置演示 Agent（只读日志，不提交）",
         "POST /api/task/stop": "停止任务 {id}（沙箱任务连带 compose 服务下线）",
         "POST /api/env/build": "构建比赛/题目层镜像 {dir, slug|comp_image|all, force?}（env_builder 子进程任务）",
         "POST /api/env/verify": "镜像探针矩阵验证 {dir, slug}",
         "POST /api/env/push": "推送已构建镜像到仓库 {dir, slugs?, registry?, no_comp?}（任务）",
         "POST /api/env/registry": "保存 Docker 仓库地址 {registry}（凭证只在本机 docker login）",
+        "POST /api/competition/scan-folder": "文件夹建赛 {name}：比赛/<name>/<分类>/<题目>/ → 注册题目 + 建 case "
+                                             "+ 附件入库（幂等，只导新题；admin 会话）",
         "POST /api/agent-gw/register": "注册协作 agent {name, label?, capabilities[], role?} → {agent_id, tag, agent_key}（key 仅此一次；admin 凭证）",
         "POST /api/agent-gw/join": "自助入网 {name, label?, capabilities[], role?}（X-Join-Token 头；无需 admin 令牌）",
+        "POST /api/agent-gw/env": "题目容器环境 {dir?, slug, action: open|exec|renew|close|status, cmd?, workdir?}："
+                                  "/workspace 即 case 目录（附件在 artifacts/，产物写 work/，直接落回本机）；"
+                                  "闲置 2 小时回收（X-Agent-Key 或 admin）",
         "POST /api/share": "一键开关局域网共享 {enabled}（admin；免重启热切换绑定，开启时自动落常驻令牌+入网码）",
         "POST /api/share/base-url": "多网卡地址切换 {url}（admin；须为本机网卡地址之一，影响展示与接入指令）",
         "GET /api/inbox/status": "半接入比赛：inbox/ 待导入附件条目（一个条目=一道题）",
@@ -78,13 +103,14 @@ API_HELP = {
         "POST /api/agent-gw/label": "agent 自改标签 {label?, note?, role?, capabilities[]}（X-Agent-Key 头）",
         "POST /api/agent-gw/join-token": "轮换/关闭入网码 {rotate?|disable?}（admin 凭证）",
         "POST /api/agent-gw/heartbeat": "agent 心跳 {status?, current_slug?, note?}（X-Agent-Key 头）",
-        "POST /api/agent-gw/claim": "认领题目 {slug}（TTL 45min；已被认领返回 409）",
+        "POST /api/agent-gw/claim": "认领题目 {slug, co?}（TTL 45min；已被认领返回 409；co:true 同题共解）",
         "POST /api/agent-gw/release": "释放认领 {slug?}",
         "POST /api/agent-gw/handoff": "交接简报 {slug, summary, findings[]}（自动释放认领；dispatch 时注入下任 prompt）",
         "POST /api/agent-gw/revoke": "吊销 agent {agent_id}（admin 凭证）",
     },
     "agent_workflow": "Agent 协作建议：GET /api/prompt 取题面与上下文 → 用 case.attempt/hypothesis/findings "
-                      "登记过程 → flag 用 case.candidate 推进 → 提交必须 submit.dryrun 预览后由人工 submit.live。",
+                      "登记过程 → flag 用 case.candidate 推进 → 提交必须 submit.dryrun 预览后由人工 submit.live；"
+                      "需要工具链时 POST /api/agent-gw/env open → exec，不要自行 pip / apt 装环境。",
 }
 
 
@@ -930,7 +956,10 @@ class RoutesMixin:
                     sandbox_argv += ["--network", net]
                 sandbox_argv += ["--add-host", "host.docker.internal:host-gateway", *gw_argv,
                                  "-v", f"{envb.docker_path(case_dir)}:/workspace",
-                                 "-v", f"{envb.docker_path(Path(__file__).resolve().parent)}:/solver:ro"]
+                                 "-v", f"{envb.docker_path(Path(__file__).resolve().parent)}:/solver:ro",
+                                 # 约束层盖在 case 挂载之上（镜像里烤的那份被 /workspace 挂载遮住了）；
+                                 # 排在下面 spec 声明的 mounts 之前，比赛级覆盖优先
+                                 *envb.constraint_mount_args()]
                 for m in sel.get("mounts") or []:
                     sandbox_argv += ["-v", f"{envb.docker_path(m['host'])}:{m['container']}:ro"]
                 sandbox_argv += ["-w", "/workspace", image, *split_cmd_template(cmd_inside)]

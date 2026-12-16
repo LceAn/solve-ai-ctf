@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### 修复（R211：容器里的 AI 一直拿不到工作约束）
+- `CLAUDE.md` / `AGENTS.md`（工作区约定 + 红线）与 `.claude/skills/`（题型方法论）烤在镜像的 `/workspace` 下，
+  但任务沙箱和题目容器环境都会把 case 目录挂到 `/workspace`——镜像里的那份被整个盖住。提示词里只有流程和
+  知识库要点、没有红线，所以这套约束在真实运行时从来到不了容器里的 AI 手里。现在两种模式都在运行时从宿主
+  只读挂载（排在 case 挂载之后、比赛级 `constraints` 之前）；真引擎实测：容器内可见、只读、case 目录照常可写。
+  改约束文件不用重建镜像。
+- 约束文件里的工作区说明改成真实布局：`/workspace` 即 case 目录（`artifacts/` 附件原件保持原样、
+  `scratch/` / `work/` 工作区、`WRITEUP.md` 产出）——原文写的 `attachments/` 目录在容器里并不存在。
+
+### 修复（R211：接口自助说明与实现脱节）
+- `/api/help` 的鉴权描述还写着「配置 `--token` 后需带 `Authorization: Bearer <token>`」——照它调用
+  `/api/action` 只会得到 401（裸令牌只在 exchange 接口出现）。改为与实现一致，并新增 `auth` 分组。
+- 补上漏登记的端点：`POST /api/agent-gw/env`（题目容器环境）、`dispatch`、`whoami`、`challenges`、`events`、
+  `contract`、`invite`、`GET /api/competition/importable`、`POST /api/competition/scan-folder`。
+- 协作契约（`GET /api/agent-gw/contract`）补上 `label` 与 `env`，版本 1.1 → 1.2（纯新增）。
+- 「快捷键与协作」弹窗里的端点列表从「截断到 2200 字符的原始 JSON」改成分组列表——写操作那一组以前根本显示不到。
+
+### 回归
+- 新增一致性断言：`/api/help` 不得列出不存在的路由、每个 agent-gw 路由都必须有文档、约束层挂载存在且顺序正确。
+- `test_workbench.py` 475 条断言（Docker 不可用时 473 条）；全量回归另在 `TZ=UTC`、`TZ=America/New_York` 下跑过。
+
 ## [v0.6.1] — 2026-12-16（目录监听 + 容器环境实测修复）
 
 ### 新增（R210：目录监听——页面开着就能发现新文件夹）

@@ -631,13 +631,20 @@ function showHelp() {
       <tr><td>侧边栏 «</td><td>折叠/展开导航</td></tr>
     </table>
     <h3>🤖 Agent 协作端点</h3>
-    <pre class="out" id="helpApi">加载 /api/help …</pre>
+    <div class="help-api" id="helpApi">加载 /api/help …</div>
     <div class="row" style="margin-top:10px">
       <button id="helpClose" class="primary">关闭</button>
     </div>`);
   $("#helpClose").onclick = closeModal;
+  // 分组列表而不是截断的原始 JSON：此前只显示前 2200 字符，写操作那一组根本看不到
   api("/api/help").then((h) => {
-    $("#helpApi").textContent = JSON.stringify(h, null, 1).slice(0, 2200);
+    const GROUPS = [["auth", "🔑 会话"], ["read", "📖 只读（免登录）"], ["write", "✍ 写操作（会话 / agent key）"]];
+    const row = ([k, v]) => `<div class="help-row"><code>${esc(k)}</code><span>${esc(v)}</span></div>`;
+    $("#helpApi").innerHTML =
+      `<p class="muted" style="margin:0 0 6px">${esc(h.description || "")}</p>`
+      + GROUPS.filter(([g]) => h[g] && Object.keys(h[g]).length)
+        .map(([g, title]) => `<h4>${title}</h4>${Object.entries(h[g]).map(row).join("")}`).join("")
+      + `<p class="muted" style="margin:8px 0 0">${esc(h.agent_workflow || "")}</p>`;
   }).catch((e) => { $("#helpApi").textContent = e.message; });
 }
 
