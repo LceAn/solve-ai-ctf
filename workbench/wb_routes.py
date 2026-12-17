@@ -1189,12 +1189,17 @@ class RoutesMixin:
                 raise ValueError("unknown competition")
             solver_dir = Path(__file__).resolve().parent
             cfg_path = _core.ROOT / "workbench-data" / "autosubmit.json"
-            max_live = 3
             cfg_all = read_json(cfg_path, {})
-            if isinstance(cfg_all.get(comp.name), dict):
-                max_live = int(cfg_all[comp.name].get("max_live", 3))
+            cfg_all = cfg_all if isinstance(cfg_all, dict) else {}
+            entry = cfg_all.get(comp.name) if isinstance(cfg_all.get(comp.name), dict) else {}
+            # 与 GET /api/autosubmit 同一缺省：没存过就是开、每轮 3 枚
+            enabled = bool(entry.get("enabled", True))
+            max_live = int(entry.get("max_live", 3))
+            # R212：本比赛的开关值显式传给猎手——此前只把整份按比赛分键的配置丢过去，
+            # 猎手读不到这一比赛的开关，页面上关掉后它照样实提
             argv = [sys.executable, "-u", str(solver_dir / "flag_hunter.py"), str(comp),
-                    "--autosubmit-config", str(cfg_path), "--max-live", str(max_live)]
+                    "--autosubmit-config", str(cfg_path), "--max-live", str(max_live),
+                    "--autosubmit" if enabled else "--no-autosubmit"]
             task = TASKS.run_custom(comp.name, "flag-hunt", "flag-agent", argv, cwd=comp)
             return self._json({"ok": True, "task": task})
         except ValueError as exc:

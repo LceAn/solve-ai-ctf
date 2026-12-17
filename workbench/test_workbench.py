@@ -2764,6 +2764,274 @@ def main() -> int:
         check("inbox status endpoint", st == 200 and s.get("exists") is True
               and s.get("pending") == [], str(s)[:100])
 
+        # F.17 R212：Flag 猎手自动提交端到端。此前提交阶段按 3 个字段拆 4 元组名单，只要有
+        #      候选通过校验必抛 ValueError——自动提交从未真正发出过；回归一直是绿的，因为只
+        #      断言了「任务结束 + 候选被标记」，从没断言过「平台真的收到了」。这里起一个假平台
+        #      真收请求，对页面开关的关/开、每轮上限、留待下轮逐条对账。
+        #      同时模拟「没开 UTF-8 模式的中文 Windows」：子进程默认按 GBK 写输出，而任务
+        #      日志按 UTF-8 解码——此前任务输出页的中文全是乱码。
+        print("== R212：Flag 猎手自动提交端到端（mock 平台真的收到）==")
+        saved_py_env = {k: os.environ.pop(k, None) for k in ("PYTHONUTF8", "PYTHONIOENCODING")}
+        import wb_core as _core_r212
+        _core_r212.child_output_utf8()
+        check("R212 child output defaults to utf-8 unless the user set it",
+              os.environ.get("PYTHONIOENCODING") == "utf-8" and "PYTHONUTF8" not in os.environ,
+              str({k: os.environ.get(k) for k in ("PYTHONUTF8", "PYTHONIOENCODING")}))
+        os.environ["PYTHONIOENCODING"] = "gbk"           # 用户自己设过的不能被覆盖
+        _core_r212.child_output_utf8()
+        check("R212 user-set PYTHONIOENCODING is kept", os.environ.get("PYTHONIOENCODING") == "gbk")
+        os.environ["PYTHONIOENCODING"] = "utf-8"          # 回到工作台补的默认值
+        http_src = (HERE / "wb_http.py").read_text(encoding="utf-8")
+        check("R212 server startup applies the child-encoding default",
+              "child_output_utf8()" in http_src.split("def main()")[1])
+
+        judge_hits = []
+
+        class MockJudge(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                judge_hits.append({"path": self.path, "auth": self.headers.get("Authorization"),
+                                   "body": self.rfile.read(n).decode("utf-8", "replace")})
+                out = json.dumps({"success": True, "data": {"status": "correct"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        judge = HTTPServer(("127.0.0.1", 0), MockJudge)
+        threading.Thread(target=judge.serve_forever, daemon=True).start()
+        live = tmp / "比赛" / "wblive"
+        live_flags = {"la": "flag{wb_live_aaa_0001}", "lb": "flag{wb_live_bbb_0002}",
+                      "lc": "flag{wb_live_ccc_0003}"}
+        setup_cmds = [[SCRIPTS / "competition.py", "init", live, "--name", "WB Live"]]
+        for i, (slug, _) in enumerate(live_flags.items()):
+            setup_cmds.append([SCRIPTS / "competition.py", "add-challenge", live, "--name", slug,
+                               "--category", "misc", "--slug", slug, "--challenge-id", str(901 + i)])
+        for argv in setup_cmds:
+            r = subprocess.run([sys.executable, *map(str, argv)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            check(f"R212 live setup {argv[3] if len(argv) > 3 else argv[1]}", r.returncode == 0,
+                  (r.stderr or "")[-200:])
+        lcfg_path = live / "competition.json"
+        lcfg = json.loads(lcfg_path.read_text(encoding="utf-8"))
+        os.environ["WB_LIVE_TOKEN"] = "wb-live-token"
+        lcfg.setdefault("platform", {}).update({
+            "base_url": f"http://127.0.0.1:{judge.server_address[1]}",
+            "auth": {"header": "Authorization", "value_prefix": "Token ", "value_env": "WB_LIVE_TOKEN"},
+            "submit": {"method": "POST", "path": "/api/v1/challenges/{challenge_id}/attempt",
+                       "content_type": "application/json",
+                       "body_template": '{"challenge_id": "{challenge_id}", "submission": "{flag}"}',
+                       "success": {"field": "data.status", "equals": "correct"}}})
+        # 比赛默认限速的加强版：两次实提至少隔 5 秒（进程开销盖不住，必须真等）
+        lcfg["rate_limit"] = "min_interval_seconds=5,max_per_window=20,window_seconds=300"
+        lcfg_path.write_text(json.dumps(lcfg, ensure_ascii=False, indent=1), encoding="utf-8")
+        for slug, flag in live_flags.items():
+            sc = live / "cases" / slug / "scratch"
+            sc.mkdir(parents=True, exist_ok=True)
+            (sc / "solve.log").write_text(f"found {flag} done\n", encoding="utf-8")
+
+        def run_hunter(enabled, max_live):
+            """经服务端派一次猎手（与页面「启动猎手扫描」同一条路由），返回任务输出。"""
+            http_post_json(port, "/api/autosubmit", {"dir": "wblive", "enabled": enabled,
+                                                     "max_live": max_live})
+            st, r = http_post_json(port, "/api/hunter/start", {"dir": "wblive"})
+            out = ""
+            if st == 200 and r.get("ok"):
+                hid = r["task"]["id"]
+                for _ in range(160):
+                    time.sleep(0.25)
+                    _st, t = http_get(port, f"/api/task/tail?id={hid}")
+                    out = t.get("output") or ""
+                    if "HUNTER DONE" in out:
+                        break
+            return out
+
+        def cand_status(slug):
+            _st, c = http_get(port, f"/api/case?dir=wblive&case_dir=cases/{slug}")
+            return {x["value"]: x["status"] for x in (c.get("candidates") or [])}
+
+        out1 = run_hunter(False, 3)
+        check("R212 hunter: switch off is honoured (page wrote enabled=false)",
+              "自动提交：关" in out1 and "进入自动提交阶段" not in out1 and not judge_hits,
+              out1[-260:])
+        check("R212 hunter: every case is validated, not only the last one",
+              all(f"✓ {s}/C0001 validated" in out1 for s in live_flags)
+              and all(v == "validated" for s in live_flags for v in cand_status(s).values()),
+              out1[-260:])
+        # 开关关着：3 枚都验证了、都在待提交名单里，但一枚都没提
+        check("R212 hunter: task output is readable Chinese on a stock Chinese Windows",
+              "本轮结束：新验证 3，待提交 3，实提 0" in out1, out1[-260:])
+
+        out2 = run_hunter(True, 1)
+        check("R212 hunter: cap 1 per round submits exactly one and defers the rest",
+              "🚀 已提交 la：flag{wb_live_aaa_0001}" in out2 and "已达本轮上限 1" in out2
+              and "HUNTER DONE validated=0 live=1" in out2 and len(judge_hits) == 1,
+              out2[-300:])
+        hit = judge_hits[0] if judge_hits else {}
+        check("R212 platform really received the live submission",
+              hit.get("path") == "/api/v1/challenges/901/attempt"
+              and hit.get("auth") == "Token wb-live-token"
+              and '"submission": "flag{wb_live_aaa_0001}"' in hit.get("body", ""), str(hit))
+        check("R212 accepted candidate + case state after live submit",
+              cand_status("la").get("flag{wb_live_aaa_0001}") == "accepted", str(cand_status("la")))
+
+        out3 = run_hunter(True, 3)
+        check("R212 hunter: deferred candidates are submitted in the next round",
+              "🚀 已提交 lb：flag{wb_live_bbb_0002}" in out3 and "🚀 已提交 lc：flag{wb_live_ccc_0003}" in out3
+              and "HUNTER DONE validated=0 live=2" in out3 and "本轮异常" not in out3
+              and [h.get("path") for h in judge_hits] == [
+                  f"/api/v1/challenges/{901 + i}/attempt" for i in range(3)],
+              out3[-300:])
+        recs = [json.loads(x) for x in
+                (live / "submissions.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+        live_recs = [x for x in recs if not x.get("dry_run", True)]
+        check("R212 submissions log has one accepted live record per flag",
+              sorted(x["challenge_slug"] for x in live_recs) == ["la", "lb", "lc"]
+              and all(x["outcome"] == "accepted" for x in live_recs), str(live_recs)[:200])
+        out4 = run_hunter(True, 3)
+        check("R212 hunter: nothing left to submit, platform not asked again",
+              "没有可提交的候选" in out4 and len(judge_hits) == 3, out4[-200:])
+
+        hunter_py = HERE / "flag_hunter.py"
+        empty = tmp / "比赛" / "wbempty"
+        (empty / "cases").mkdir(parents=True)
+
+        def hunter_cli(cfg, *extra):
+            argv = [sys.executable, str(hunter_py), str(empty)]
+            if cfg is not None:
+                cfg_file = tmp / "hunter_cfg.json"
+                cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+                argv += ["--autosubmit-config", str(cfg_file)]
+            return subprocess.run([*argv, *extra], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace")
+
+        def banner(cfg, *extra):
+            r = hunter_cli(cfg, *extra)
+            lines = r.stdout.splitlines()
+            return r.returncode, (lines[0] if lines else ""), ("本轮异常" in r.stdout)
+
+        rc, line, err = banner(None)
+        check("R212 hunter CLI: no config = auto-submit on; empty competition does not crash",
+              rc == 0 and "自动提交：开（每轮上限 3）" in line and not err, line)
+        rc, line, err = banner({"wbempty": {"enabled": False, "max_live": 4}})
+        check("R212 hunter CLI reads the per-competition switch (off)",
+              rc == 0 and "自动提交：关" in line and not err, line)
+        rc, line, err = banner({"wbempty": {"enabled": True, "max_live": 2}})
+        check("R212 hunter CLI reads the per-competition switch (on, cap 2)",
+              "自动提交：开（每轮上限 2）" in line and not err, line)
+        rc, line, err = banner({"enabled": False})
+        check("R212 hunter CLI still accepts the flat form", "自动提交：关" in line and not err, line)
+        rc, line, err = banner({"wbempty": {"enabled": True, "max_live": 2}}, "--no-autosubmit")
+        check("R212 --no-autosubmit overrides the config", "自动提交：关" in line and not err, line)
+        rc, line, err = banner({"wbempty": {"enabled": False}}, "--autosubmit")
+        check("R212 --autosubmit overrides the config", "自动提交：开" in line and not err, line)
+        r = hunter_cli(None, "--autosubmit", "--no-autosubmit")
+        check("R212 --autosubmit / --no-autosubmit are mutually exclusive", r.returncode == 2)
+        r = subprocess.run([sys.executable, str(hunter_py), "--help"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+        check("R212 hunter --help tells the truth about the default",
+              "缺省视为关闭" not in r.stdout and "默认开启" in r.stdout and "--no-autosubmit" in r.stdout,
+              r.stdout[-220:])
+
+        h_spec = importlib.util.spec_from_file_location("flag_hunter_r212", hunter_py)
+        hunter_mod = importlib.util.module_from_spec(h_spec)
+        h_spec.loader.exec_module(hunter_mod)
+        import types as _types_r212
+
+        def _proc(stderr="", stdout=""):
+            return _types_r212.SimpleNamespace(stderr=stderr, stdout=stdout, returncode=2)
+        check("R212 hunter recognises only the rate-limit rejection as waitable",
+              hunter_mod.rate_limit_wait(_proc("rate limit: wait 1.5s since the last live submission")) == 1.5
+              and hunter_mod.rate_limit_wait(_proc("duplicate: this flag was already submitted")) is None
+              and hunter_mod.rate_limit_wait(_proc("rate limit: 20 live submissions in the last 300s")) is None)
+
+        # 提交阶段的确定性演练（子进程与 sleep 换成假的）：置信高的先提、限速就等、
+        # 要等太久的不等、每轮上限把其余留到下轮
+        def add_case(slug, status):
+            d = live / "cases" / slug
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "case.json").write_text(json.dumps({"slug": slug, "candidates": [
+                {"id": "C0001", "value": f"flag{{wb_live_{slug}_0009}}", "status": status}]}),
+                encoding="utf-8")
+        add_case("ld", "validated")      # 上一轮留下的（rank 2）
+        add_case("le", "unverified")     # 本轮新验证，只过默认格式（rank 1）
+
+        def drill(dry_answers, max_live):
+            calls, sleeps, state = [], [], {"dry": 0}
+
+            def fake_run(argv):
+                argv = [str(a) for a in argv]
+                calls.append(argv)
+                if "--live" in argv:
+                    return _types_r212.SimpleNamespace(returncode=0, stdout="", stderr="")
+                if "--candidate" in argv and "submitter.py" in argv[0]:
+                    ans = dry_answers[min(state["dry"], len(dry_answers) - 1)]
+                    state["dry"] += 1
+                    return _types_r212.SimpleNamespace(returncode=0 if ans is None else 2,
+                                                       stdout="", stderr=ans or "")
+                return _types_r212.SimpleNamespace(returncode=0, stdout="", stderr="")
+            real_run, real_sleep = hunter_mod.run, hunter_mod.time.sleep
+            hunter_mod.run, hunter_mod.time.sleep = fake_run, lambda s: sleeps.append(s)
+            try:
+                return hunter_mod.hunt_round(live, True, max_live), calls, sleeps
+            finally:
+                hunter_mod.run, hunter_mod.time.sleep = real_run, real_sleep
+
+        def live_flags_of(calls):
+            return [c[c.index("--flag") + 1] for c in calls if "--live" in c]
+        (res, calls, sleeps) = drill(["rate limit: wait 2.0s since the last live submission", None], 1)
+        check("R212 higher-confidence candidate first, waits out a short rate limit, cap 1 defers the rest",
+              res == (1, 1) and len(sleeps) == 1 and abs(sleeps[0] - 2.3) < 1e-6
+              and live_flags_of(calls) == ["flag{wb_live_ld_0009}"],
+              f"res={res} sleeps={sleeps} live={live_flags_of(calls)}")
+        (res, calls, sleeps) = drill(["rate limit: wait 90.0s since the last live submission", None], 3)
+        check("R212 a long rate-limit wait is deferred to the next round, not slept away",
+              res == (1, 1) and sleeps == [] and live_flags_of(calls) == ["flag{wb_live_le_0009}"],
+              f"res={res} sleeps={sleeps} live={live_flags_of(calls)}")
+        (res, calls, sleeps) = drill(["rate limit: 20 live submissions in the last 300s (max 20)", None], 3)
+        check("R212 an exhausted window is not mistaken for a short wait",
+              res == (1, 1) and sleeps == [] and live_flags_of(calls) == ["flag{wb_live_le_0009}"],
+              f"res={res} sleeps={sleeps} live={live_flags_of(calls)}")
+        routes_src = (HERE / "wb_routes.py").read_text(encoding="utf-8")
+        check("R212 server passes the page's switch to the hunter explicitly",
+              '"--autosubmit" if enabled else "--no-autosubmit"' in routes_src)
+        hunter_src = hunter_py.read_text(encoding="utf-8")
+        check("R212 hunter unpacks the 4-field list and validates after scanning everything",
+              "for slug, cid, val in" not in hunter_src and "for _rank, slug, cid, val in pool" in hunter_src
+              and hunter_src.index("scan-flags") < hunter_src.index("pool = []"),
+              "提交名单拆包/扫描与校验顺序回退")
+
+        # 文档对齐实现：README 写错的默认值、缺的页签、缺的镜像、过期的断言数与路线图
+        readme = (HERE / "README.md").read_text(encoding="utf-8")
+        nav_labels = re.findall(r'data-tab="[a-z0-9]+"[^>]*aria-label="([^"]+)"', nav_html)
+        missing_tabs = [x for x in nav_labels if x not in readme]
+        check("R212 workbench README documents every navigation tab", len(nav_labels) >= 14 and not missing_tabs,
+              f"未写进 README 的页签: {missing_tabs}")
+        check("R212 workbench README states the real auto-submit default",
+              "默认关" not in readme and "默认开" in readme and "--no-autosubmit" in readme)
+        missing_builds = [f"{c}/{img}" for c, img in wb.wb_sandbox.SANDBOX_DEFAULTS["images"].items()
+                          if f"-t {img} ." not in readme]
+        check("R212 README build list covers every category image", not missing_builds, str(missing_builds))
+        check("R212 README has no stale assertion counts / roadmap claims",
+              "41 项断言" not in readme and "尚未实现" not in readme and "--lan" in readme
+              and "启动工作台.py" in readme)
+        design_doc = (HERE / "docker" / "COMPETITION_ENV_DESIGN.md").read_text(encoding="utf-8")
+        stale_refs = sorted(set(re.findall(r"server\.py:\d+", design_doc)))
+        check("R212 env design doc has no dead server.py line references", not stale_refs, str(stale_refs))
+        root_readme = (HERE.parent / "README.md").read_text(encoding="utf-8")
+        check("R212 root README says the hunter submits by default and how to turn it off",
+              "默认开启" in root_readme and "--no-autosubmit" in root_readme)
+
+        for k, v in saved_py_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        judge.shutdown()
+
         httpd.shutdown()
         print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
         return 1 if FAIL else 0

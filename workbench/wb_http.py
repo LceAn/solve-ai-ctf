@@ -351,6 +351,7 @@ def main() -> int:
     TASKS.agent_cmd = args.agent_cmd
     # 子进程（env_builder / kb_search / inbox_import…）与本进程共用同一数据目录
     os.environ.setdefault("WB_DATA_DIR", str(_core.data_dir()))
+    _core.child_output_utf8()   # R212：子进程输出统一 UTF-8，任务输出页不再乱码
     _migrate_legacy_data_dir()
 
     ThreadingHTTPServer.request_queue_size = 16

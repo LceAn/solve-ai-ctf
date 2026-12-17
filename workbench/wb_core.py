@@ -109,6 +109,18 @@ def data_dir() -> Path:
     return Path(env) if env else ROOT / "workbench-data"
 
 
+def child_output_utf8() -> None:
+    """让 Python 子进程把输出写成 UTF-8（R212）。
+
+    工作台读子进程输出一律按 UTF-8 解码（任务日志 tail、动作结果、env_builder 的报错），
+    但 Python 子进程往文件/管道写输出时默认用系统 ANSI 代码页——中文 Windows 上是 GBK，
+    于是任务输出页、猎手实时输出全是乱码（只在没开 UTF-8 模式的机器上暴露）。
+    子进程继承本进程环境，补一次默认值就能覆盖任意层级的子进程（猎手 → submitter）；
+    用户自己设过 PYTHONIOENCODING 的不动。
+    """
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+
+
 def read_json(path: Path, default):
     try:
         return json.loads(path.read_text(encoding="utf-8"))

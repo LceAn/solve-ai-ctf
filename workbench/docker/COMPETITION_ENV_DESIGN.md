@@ -14,9 +14,9 @@
 | 现有 | 位置 | 结论 |
 |---|---|---|
 | 7 个静态题型镜像 | workbench/docker/{base,misc,crypto,pwn,web,reverse,forensics}/ | 能力已分层，但**只读不改** |
-| 按类别选镜像 | workbench/server.py:1127 `SANDBOX_DEFAULTS.images` | 题目只能"选"，不能"定义" |
-| 运行时安全模型 | workbench/server.py:1422-1473（cap-drop ALL / 断网默认 / 三限 / 看门狗） | 保留，是本设计的监管底座 |
-| 比赛目录结构 | scripts/competition.py:86 `cmd_init` | 有 `cases/`、`artifacts/`，**没有 env/** |
+| 按类别选镜像 | workbench/wb_sandbox.py 的 `SANDBOX_DEFAULTS.images` | 题目只能"选"，不能"定义" |
+| 运行时安全模型 | workbench/wb_routes.py 派发处 + wb_tasks.py 看门狗（cap-drop ALL / 断网默认 / 三限 / 看门狗） | 保留，是本设计的监管底座 |
+| 比赛目录结构 | scripts/competition.py 的 `cmd_init` | 有 `cases/`、`artifacts/`，**没有 env/** |
 
 空缺一句话：**镜像层是"题型粒度"，而比赛需要"题目粒度"。**
 
@@ -130,10 +130,10 @@ provenance（SKILL.md 红线第 7/8 条）；端口只绑 `127.0.0.1`。
 
 ## 4. 运行编排：单容器走老路，多服务走 compose
 
-- **单容器题**（绝大多数）：现有 `docker run` 路径（server.py:1459）一行不改，只换镜像 tag。
+- **单容器题**（绝大多数）：现有 `docker run` 路径（wb_routes.py 派发求解处）一行不改，只换镜像 tag。
 - **多服务题**：builder 渲染 `gen/<slug>/compose.yaml`（默认 `internal: true` 的独立网络），
   runner 用 `docker compose -p ctf-<comp>-<slug>` 拉起；solver 容器以
-  `--network <project>_default` 加入；任务结束看门狗（server.py:722）在 `docker stop` 之后追加
+  `--network <project>_default` 加入；任务结束看门狗（wb_tasks.py）在 `docker stop` 之后追加
   `docker compose down -v`。服务生命周期与求解任务同生共死，不留孤儿容器。
 
 ```
@@ -149,7 +149,7 @@ provenance（SKILL.md 红线第 7/8 条）；端口只绑 `127.0.0.1`。
 
 ## 5. 镜像选择优先级与集成点（落到现有代码）
 
-派发求解时（server.py dispatch，~1422 处的 `image =` 逻辑替换为）：
+派发求解时（wb_routes.py 派发求解处的镜像选择，现为 `envb.resolve_image(...)`）：
 
 ```
 1. case.json env.image        （题目人工指定，最高；缺失 → 硬报错，不静默回落）
@@ -166,8 +166,8 @@ provenance（SKILL.md 红线第 7/8 条）；端口只绑 `127.0.0.1`。
 | 1 | scripts/competition.py `cmd_init`（:86） | 创建 `env/` 骨架 + comp.yaml 模板 | ✅ |
 | 2 | scripts/competition.py `cmd_add_challenge` | 每题生成 `env/challenges/<slug>.yaml` 骨架（fetch_challs 经 add-challenge 注册时同样生效） | ✅ |
 | 3 | workbench/env_builder.py（新增） | `build / status / verify / export / preheat / render` | ✅ |
-| 4 | workbench/server.py dispatch | 镜像选择按 §5 优先级，读 `gen/.built.json`；spec 声明的 cap 白名单与资源收紧生效 | ✅ |
-| 5 | workbench/server.py 任务生命周期 | 有 compose 的任务在结束/超时/手动停止时 `compose down -v` | ✅ |
+| 4 | workbench/wb_routes.py 派发求解 | 镜像选择按 §5 优先级，读 `gen/.built.json`；spec 声明的 cap 白名单与资源收紧生效 | ✅ |
+| 5 | workbench/wb_tasks.py 任务生命周期 | 有 compose 的任务在结束/超时/手动停止时 `compose down -v` | ✅ |
 | 6 | workbench static 前端 | 「比赛管理 → 🐳 环境」面板：L0/L1/L2 状态、构建/验证按钮、spec 漂移 | ✅ |
 | 7 | workbench/test_workbench.py | 双解析器一致性回归 + 渲染/合并/tag/逃逸 + env API（98 项断言） | ✅ |
 

@@ -67,8 +67,6 @@ python 启动工作台.py --competition "比赛/xxx"      # 指定比赛目录
 python 启动工作台.py --agent-cmd "python -u {solver_dir}/your_solver.py {prompt_file}"
 python 启动工作台.py --host 0.0.0.0 --token <TOKEN>  # 局域网/Tailscale 共享
 python 启动工作台.py --lan                           # 共享 + 常驻令牌 + 其他 AI 自助入网
-# 共享模式下：在跑 server 的这台机器上打开页面 = 自动管理员，不用粘贴令牌；
-#             其他设备在「AI 看板 → 接入」里粘贴一次令牌即可（之后自动续期）
 
 # 首次体验任务链路：运行任务页 → 「运行演示 Agent」（无需 --agent-cmd）
 ```
@@ -85,7 +83,9 @@ python workbench/fetch_challs.py 比赛/xxx
 # ③ 工作台页面派发求解任务（可勾选 Docker 沙箱 / 模型网关）
 
 # Flag 猎手：自动扫描全部 case → 校验 → 按置信分层自动提交抢一血
+# 注意：自动提交默认开启（dry-run 通过即 --live，每轮上限 3）——只想校验不提交加 --no-autosubmit
 python workbench/flag_hunter.py 比赛/xxx
+python workbench/flag_hunter.py 比赛/xxx --no-autosubmit
 ```
 
 平台令牌只放环境变量（如 `CTF_TOKEN`），绝不写入文件。
@@ -222,8 +222,8 @@ graph LR
 - 未知附件只做静态分诊，绝不直接执行
 - 沙箱：cap-drop ALL、no-new-privileges、内存/CPU/Pids 三限、默认断网、超时强停
 - **提交**：默认 dry-run，`--live` 需显式确认；滑动窗口限速 + flag 哈希去重。
-  **例外**：Flag 猎手是显式启动的抢一血通道，`--autosubmit-config` 缺省开启自动 live，
-  由 max_live 限流 + 正则校验 + dry-run 预检三重保护
+  **例外**：Flag 猎手默认开启自动提交（页面开关按比赛保存；命令行加 `--no-autosubmit` 关闭），
+  由每轮上限 + 正则校验 + dry-run 预检 + 平台限速等待保护
 - 凭证只存环境变量；模型网关一次性令牌，上游 key 不下容器
 - 共享模式强制 `--token` 鉴权；前端 CSP 自检（禁 eval）与 eslint 质量门进 CI
 

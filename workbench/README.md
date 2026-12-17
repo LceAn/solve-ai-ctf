@@ -5,22 +5,30 @@
 ## 启动
 
 ```bash
+# 最省事：一键启动（自动选第一个已初始化的比赛并打开浏览器；Windows 也可双击 启动工作台.bat）
+python solve-ai-ctf/启动工作台.py
+
+# 或者直接起服务：
 python solve-ai-ctf/workbench/server.py            # http://127.0.0.1:8787（仅本机）
 python solve-ai-ctf/workbench/server.py --open     # 启动后自动开浏览器
 python solve-ai-ctf/workbench/server.py --port 9000 \
   --agent-cmd "python -u {solver_dir}/demo_solver.py {prompt_file}"   # 启用任务派发
 ```
 
+- 一键启动器把参数原样透传给服务端（`--lan`、`--competition "比赛/xxx"`、`--agent-cmd …`）；单独一个位置参数当作比赛目录：`python solve-ai-ctf/启动工作台.py "比赛/xxx"`。在 `solve-ai-ctf/` 目录里运行时去掉路径前缀即可。
+- 端口上已经有工作台在跑时不会再叠一个（多个进程叠占同一端口会让请求落到旧进程，表现为「改了没生效」）——先关掉原来的启动窗口再启动。
 - `--agent-cmd`：真实求解命令模板，占位符 `{prompt_file}`（生成的提示词文件）、`{case_dir}`（题目工作区）、`{solver_dir}`（workbench 目录，含空格路径已自动加引号）。未配置时真实启动按钮保持禁用，但仍可运行内置演示 Agent 验证任务链路。
 - 首次体验：即使未配置真实 Agent，任务页也可点击「运行演示 Agent」。它只读取生成的提示词并输出三阶段日志，不产生 flag、不调用提交接口；用于验收“派发 → tail → 完成”链路。
-- 服务自动扫描 `比赛/*/`（未初始化的目录显示空态）；右上角下拉切换比赛。
+- 服务自动扫描 `比赛/*/`（未初始化的目录显示空态）；顶部「当前比赛」下拉切换比赛。页面开着时每 15 秒自动发现 `比赛/` 下新建的文件夹：已初始化的直接进下拉，没初始化的出一条横幅，点一下即可「按文件夹建赛」。
 
 ### 多机共享（局域网 / Tailscale，多 AI 协作）
 
 ```bash
+python solve-ai-ctf/workbench/server.py --lan                            # 一键共享（= 双击 启动工作台-共享.bat）
 python solve-ai-ctf/workbench/server.py --host 0.0.0.0 --token <自定义口令>
 ```
 
+- `--lan` 是最省事的共享方式：绑定 `0.0.0.0`、自动生成**常驻访问令牌**（落在 `workbench-data/lan-token.txt`，重启不换，队员粘贴一次即可），并开启**其他 AI 自助入网**——入网码（`wbj_…`）在「AI 看板」里查看或重置，其他 AI 凭它自助加入，不需要管理员令牌，重置后旧码立即作废。已经是仅本机模式开着时，也可以在「AI 看板」里一键开/关共享，不用重启。
 - `--host 0.0.0.0` 时启动横幅**自动列出所有网卡地址**（局域网 192.168.x、Tailscale/WSL 虚拟网卡等），其它机器的 Agent/浏览器直接访问对应地址。
 - `--token`（或环境变量 `WB_TOKEN`）开启令牌鉴权：只读接口免登录（队员浏览模式，数据照常看），
   写操作需要管理员会话。**在跑 server 的那台机器上打开页面会自动登录**（`POST /api/auth/local`，只认回环连接；
@@ -31,19 +39,24 @@ python solve-ai-ctf/workbench/server.py --host 0.0.0.0 --token <自定义口令>
 
 ## 功能页（对照 CTF-BTFly 与老 warroom 面板）
 
-| 标签 | 内容 | 来源 |
+| 页签（侧边栏顺序） | 内容 | 来源 |
 |---|---|---|
-| 总览 | 按类别分组的题目卡：状态点、分值、假设/尝试/候选计数、得分进度 | BTFly 全部题目 |
-| 题目 | **8 个子页签工作区**：概览（状态流条 + 题面 + 分诊摘要 + 工作区统计）/ 假设阶梯 / 尝试记录（带执行者标签）/ 证据线索 / **排除·失败**（rejected 假设 + 失败尝试，防重复踩坑）/ Flag 候选快审 / **提示词**（continue/fresh/submit/review 四模板 + 一键复制）/ **守则**（SKILL.md 精华） | BTFly 题目工作区 + 老 warroom 七页签 |
+| 比赛总览 | 按类别分组的题目卡：状态点、分值、假设/尝试/候选计数、得分进度 | BTFly 全部题目 |
+| 流程看板 | 每道题当前所处的环节（从新题到已关闭）；点卡片直接进题目工作区 | — |
+| 题目工作区 | **10 个子页签**：概览（状态流条 + 题面 + 分诊摘要 + 工作区统计）/ 🤝 协作看板 / 假设阶梯 / 尝试记录（带执行者标签）/ 证据线索 / **排除·失败**（rejected 假设 + 失败尝试，防重复踩坑）/ Flag 历史 / 🖥️ 环境（一键开本题的容器环境）/ **提示词**（continue/fresh/submit/review 四模板 + 一键复制）/ **守则**（SKILL.md 精华） | BTFly 题目工作区 + 老 warroom 七页签 |
 | AI 看板 | **多泳道时间线 SVG**：题目事件按 kind 着色、求解任务为跨度条并带 **Agent 彩色标签**；时间窗 6h～30d 可调 | 老 warroom 泳道时间线 |
-| Flag 审核 | **🚩 Flag 猎手**（专职代理：一键派发，自主扫描全部 case → 对照 flag 正则校验 → 误报黑名单过滤 → 高置信自动 validated）→ **✅ 可用标志** 区即时展示，每枚带一键提交；**自动提交开关**（默认关）：开启后 dry-run 通过即 `--live`，每轮限额保护 | BTFly 人工审核门的自动化延伸 |
+| Flag 审核 | **🚩 Flag 猎手**（专职代理：一键派发，自主扫描全部 case → 对照 flag 正则校验 → 误报黑名单过滤 → 高置信自动 validated）→ **✅ 可用标志** 区即时展示，每枚带一键提交；**自动提交开关**（默认开）：dry-run 通过即 `--live`，「每轮上限」限制一轮最多实提几枚（默认 3），其余留到下一轮；按比赛分别保存 | BTFly 人工审核门的自动化延伸 |
 | 运行任务 | 按命令模板派发求解任务（带**执行者标签**），输出实时 tail、可停止；任务记录持久化于 `workbench-data/` | BTFly 任务生命周期 + Pi RPC 输出 |
-| 系统概况 | 执行链路图 + 健康卡（服务/脚本层/self_test/Docker/命令模板/数据统计，30s 缓存） | BTFly 系统概况 |
 | 时间线 | `events.jsonl` 事件流，**SSE 实时推送**（断线自动重连） | BTFly WebSocket 推送 |
-| 文件 / 日志 | case 或整个比赛根目录的只读文件树 + 内容查看（二进制标注，单文件 2MB） | BTFly 文件浏览 |
-| 知识库 / 提示词 | `kb_search.py` 检索；按 case 上下文生成 Agent 提示词 | BTFly 提示词模板 |
+| 排行榜 | 训练仪表盘：个人 / 队伍视角、AI 协作榜（SSE 自动刷新） | — |
+| 资源库 | references、writeup 与外部链接的一站式检索 | — |
+| 知识库 | `kb_search.py` 检索 `references/*.md`；按 case 上下文生成 Agent 提示词 | BTFly 提示词模板 |
 | 文档 / WP | `docs/*.md` 渲染（迷你 markdown，支持表格/代码块）；题目页可生成 WRITEUP 草稿 | BTFly 解题报告 |
-| 比赛动作 | **开赛自动化代理**：🔌 自动对接平台（探测 CTFd 系 API → 自动写入提交脚本配置）+ 📥 自动抓题注册（拉列表逐题建 case）——进度均在「运行任务」页实时可见；另有注册题目、优先级、warroom、追加事件 | — |
+| 文件 / 日志 | case 或整个比赛根目录的只读文件树 + 内容查看（二进制标注，单文件 2MB） | BTFly 文件浏览 |
+| 环境 | 比赛环境：四层镜像矩阵 · env spec · Docker 运行态（构建 / 校验 / 预热 / 导出） | — |
+| 系统概况 | 执行链路图 + 健康卡（服务/脚本层/self_test/Docker/命令模板/数据统计，30s 缓存） | BTFly 系统概况 |
+| 连接监控 | 设备连接 · AI 活跃 · 来源 IP | — |
+| 比赛管理 | **开赛自动化代理**：🔌 自动对接平台（探测 CTFd 系 API → 自动写入提交脚本配置）+ 📥 自动抓题注册（拉列表逐题建 case）——进度均在「运行任务」页实时可见；另有注册题目、优先级、warroom、追加事件 | — |
 
 ## Docker 沙箱执行（参考 CTF-BTFly 落地）
 
@@ -52,8 +65,8 @@ python solve-ai-ctf/workbench/server.py --host 0.0.0.0 --token <自定义口令>
 - **镜像分层全家桶**（`workbench/docker/`，改编自 BTFly 的 MIT 镜像，工具版本沿用其验证清单）：
   `ctfbox-base`（python-slim + 通用 CLI）→ 按题目类别自动选择：`ctfbox-crypto`（john/gmpy2/z3）、
   `ctfbox-pwn`（pwntools/gdb/qemu，运行时自动 `--cap-add SYS_PTRACE`）、`ctfbox-web`（nmap/sqlmap/gobuster）、
-  `ctfbox-reverse`（angr/apktool/strace）、`ctfbox-forensics`（volatility3/tshark/yara）、`ctfbox-misc`（通用兜底）。
-  类别镜像未构建时自动回落默认镜像。
+  `ctfbox-reverse`（angr/apktool/strace）、`ctfbox-forensics`（volatility3/tshark/yara）、`ctfbox-ai`（AI 安全题型）、`ctfbox-misc`（通用兜底）。
+  类别镜像未构建时自动回落默认镜像；题目或比赛 spec 显式指定的镜像缺失则拒绝派发并提示构建（pwn 换 glibc 是灾难，不静默替换）。
 - **安全模型**（对齐 BTFly `internal/sandbox/manager.go` 并补上其留白）：
   `--cap-drop ALL` + `--security-opt no-new-privileges` + `--memory/--cpus/--pids-limit` 三限 + 容器名 `ctfwb-sbx-*` 便于对账；**默认 `--network none`**（BTFly 实际用 bridge，我们加严）；**服务端看门狗**超时强制 `docker stop`（BTFly 无任务级超时）。
 - **文件交换**：单一 bind mount 双向读写——`case 目录 ↔ /workspace`（附件在 `artifacts/`，产物落回 case 目录）、`workbench 只读 ↔ /solver`；命令模板占位符在沙箱下映射为容器内路径（`{prompt_file}`→`/workspace/scratch/agent-prompt.txt`）。容器 `--rm` 用完即清，无需 docker cp/exec。
@@ -71,7 +84,9 @@ python solve-ai-ctf/workbench/server.py --host 0.0.0.0 --token <自定义口令>
   docker build -f web/Dockerfile -t ctfbox-web:0.1.0 .
   docker build -f reverse/Dockerfile -t ctfbox-reverse:0.1.0 .
   docker build -f forensics/Dockerfile -t ctfbox-forensics:0.1.0 .
+  docker build -f ai/Dockerfile -t ctfbox-ai:0.1.0 .
   ```
+  也可以用 `python solve-ai-ctf/workbench/env_builder.py preheat "比赛/xxx"` 按题目的题型预热。
 - **配置**：`POST /api/sandbox`（enabled/image/images/network/memory/cpus/pids/timeout_min/cmd/gateway/upstream_base），任务页勾选框旁实时显示 Docker 与镜像状态。
 
 ### 模型网关（API key 不下容器，沿用 BTFly modelgateway 思路）
@@ -97,12 +112,17 @@ export OPENAI_API_KEY="sk-..."                        # 真实 key 只存宿主
 比赛开始 → 点「启动猎手扫描」（或经任务系统定时派发）
   → flag_hunter.py：扫描全部 case → 对照题目 flag 正则自主校验（误报黑名单兜底）
   → 高置信候选自动 validated → 前端「✅ 可用标志」即时展示
-  → 人工点「提交…」走 dry-run 预览后放行；或开启「自动提交」由猎手直接 dry-run→--live（每轮限额）
+  → 人工点「提交…」走 dry-run 预览后放行；或开启「自动提交」由猎手直接 dry-run→--live（每轮上限）
 ```
 
+- **自动提交默认开启**（按比赛分别保存，「Flag 审核」页的开关可关）。每枚候选先 dry-run，通过才 `--live`；一轮最多实提「每轮上限」枚（默认 3），其余留到下一轮。已验证但还没提交的候选（上一轮超出上限、被平台限速，或人工点过「校验通过」的）下一轮会继续提；遇到平台限速会等够间隔再提。
 - 提交脚本即 `scripts/submitter.py`：平台适配器（`config/platform.template.json`）+ 滑动窗口限速 + flag 哈希去重，猎手只是它的调用方。
-- 猎手是确定性脚本（`workbench/flag_hunter.py`，零依赖可独立运行）；需要真正"读题解题"的 AI 智能体，用题目页「提示词」的 submit 模板派发任务即可，产出的候选同样汇入本闭环。
-- 安全层级：误报黑名单 → 正则校验 → dry-run 预览 → 限额（默认 3/轮）→ submitter 去重。每层都可独立拦截。
+- 猎手是确定性脚本（`workbench/flag_hunter.py`，零依赖可独立运行）；需要真正"读题解题"的 AI 智能体，用题目页「提示词」的 submit 模板派发任务即可，产出的候选同样汇入本闭环。命令行单独跑时同样是默认实提——只想扫描校验、不提交，加 `--no-autosubmit`：
+  ```bash
+  python solve-ai-ctf/workbench/flag_hunter.py "比赛/xxx" --no-autosubmit   # 只校验
+  python solve-ai-ctf/workbench/flag_hunter.py "比赛/xxx" --max-live 3       # 默认：自动提交
+  ```
+- 安全层级：误报黑名单 → 正则校验 → dry-run 预览 → 每轮上限（默认 3）→ submitter 限速与去重。每层都可独立拦截。
 
 ## 开赛自动化（对接 → 抓题 → 解题 → 提交 全链路）
 
@@ -112,30 +132,34 @@ export OPENAI_API_KEY="sk-..."                        # 真实 key 只存宿主
 ① 🔌 自动对接平台（platform-agent）
    探测 CTFd 系 API → 写入 platform 段（列表/提交端点）→ 提交脚本即就绪
 ② 📥 自动抓题（chall-agent）
-   拉取题目列表 → 逐题自动注册 case（附件手动放入 artifacts/）
+   拉取题目列表 → 逐题自动注册 case；配好题目详情端点时附件自动下载并登记 sha256，
+   否则提醒手动放入 artifacts/
 ③ ⚡ 派发求解（solver 任务，可选 Docker 沙箱 + 模型网关）
-④ 🚩 Flag 猎手（默认自动提交抢一血）→ 🎉 全局 toast 报喜
+④ 🚩 Flag 猎手（自动提交默认开启）→ 🎉 全局 toast 报喜
 ```
 
 - 前置：环境变量设置平台令牌（如 `CTF_TOKEN`，见比赛管理页显示的变量名）
 - 代理均为确定性脚本：`workbench/platform_agent.py`、`workbench/fetch_challs.py`，可独立 CLI 运行
-- 对接代理目前覆盖 CTFd 系形态；其它平台需人工对照 `config/platform.template.json` 填列表端点后，抓题代理即可工作
+- 平台形态由 `workbench/platform_adapters.py` 的适配器提供：`competition.json` 的 `platform.adapter` 写 `"ctfd"` 或 `"buuctf"` 即可用各自的缺省端点（BUUCTF 预设见 `workbench/presets/buuctf.json`，凭据只走环境变量 `CTF_CREDENTIALS_JSON`）。其它平台对照 `config/platform.template.json` 填列表端点后，抓题代理即可工作
 
 ## 架构约定
 
-- **server.py 只做两件事**：读 JSON 数据文件渲染 API；把写操作以 list-argv 子进程转发给 `solve-ai-ctf/scripts/` 既有脚本。校验、状态机、限速、去重都在脚本里，UI 不重写。
+- **server.py 只做两件事**：读 JSON 数据文件渲染 API；把写操作以 list-argv 子进程转发给 `solve-ai-ctf/scripts/` 既有脚本。校验、状态机、限速、去重都在脚本里，UI 不重写。逻辑按模块拆在 `wb_*.py`（路由 / 任务 / 动作 / 沙箱 / 网关 / 容器环境），`server.py` 只是入口。
+- **子进程输出统一 UTF-8**：工作台按 UTF-8 读任务日志和动作结果，启动时给 Python 子进程补 `PYTHONIOENCODING=utf-8`（用户自己设过的不动），任务输出页的中文在中文 Windows 上不再乱码。
 - **安全**：默认仅 127.0.0.1；路径防目录穿越；动作白名单 + 枚举二次校验；`submit.live` 需显式 `confirm:true`；凭证只走环境变量；共享模式务必配 `--token`。
 - **数据不变**：artifacts 不可变；UI 写操作全部经脚本落盘。
 
 ## 测试
 
 ```bash
-python solve-ai-ctf/workbench/test_workbench.py   # 临时目录起真实服务，41 项断言（含令牌鉴权/看板/提示词模板）
+python solve-ai-ctf/workbench/test_workbench.py   # 临时目录起真实服务跑全量回归（含 mock 平台、mock 上游、fake docker；装了 Docker 时多跑沙箱冒烟）
 python solve-ai-ctf/scripts/self_test.py          # 既有脚本回归
 ```
 
-## 路线图（对照 CTF-BTFly 尚未实现）
+回归同时会跑前端单测（`workbench/test_*.mjs`）和 eslint，并核对 README 与实现是否一致（页签、镜像清单、默认值）。
 
-- Windows 原生沙箱（BTFly 2.7.2 的 sandbox-broker/runner 方案）或 Docker 沙箱执行
-- 多模型/多 Agent 协作模式（黑板/超级模式）；MCP Server 绑定与 Tool Pack 管理
-- 模型用量统计；主题系统
+## 路线图（对照 CTF-BTFly 还没做的）
+
+- Windows 原生沙箱（BTFly 2.7.2 的 sandbox-broker/runner 方案）——目前没有 Docker 的机器只能宿主直跑
+- MCP Server 绑定与 Tool Pack 管理
+- 按 token 计的模型用量统计（网关目前只按任务令牌记请求数与字节数）
