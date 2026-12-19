@@ -2,7 +2,7 @@
 import { S } from "../state.js";
 import { $, esc } from "../ui.js";
 import { stopEventStream, tlItemHtml, startEventStream } from "../sse.js";
-import { evLabel } from "./detail.js";
+import { evKindLabel, evLabel } from "../events.js";
 
 let TL_FILTER = localStorage.getItem("wb.tlfilter") || "";
 
@@ -13,8 +13,8 @@ export function renderTimeline() {
   // R59-TL1：按事件类型过滤（chips，状态持久化）
   const kinds = [...new Set(evs.map((e) => e.kind).filter(Boolean))];
   const chips = kinds.slice(0, 12).map((k) =>
-    `<button class="small" data-tlf="${esc(k)}"
-      style="margin:0 4px 4px 0;${TL_FILTER === k ? "border-color:var(--accent);color:var(--accent)" : ""}">${esc(k)} ${evs.filter((e) => e.kind === k).length}</button>`).join("");
+    `<button class="small" data-tlf="${esc(k)}" title="${esc(k)}"
+      style="margin:0 4px 4px 0;${TL_FILTER === k ? "border-color:var(--accent);color:var(--accent)" : ""}">${esc(evKindLabel(k))} ${evs.filter((e) => e.kind === k).length}</button>`).join("");
   if (TL_FILTER) evs = evs.filter((e) => e.kind === TL_FILTER);
   el.innerHTML = `<div class="panel"><h3>比赛事件流（events.jsonl · ${evs.length}/${S.comp.events.length} 条 · SSE 实时推送）</h3>
     <div style="margin:0 0 8px">

@@ -24,7 +24,9 @@ export function renderKb() {
   // R55-K2：检索统计卡（命中率 + 零命中补洞清单）
   api("/api/kb/stats").then((st) => {
     const host = document.getElementById("kbStats");
-    if (!host || !st.total) return;
+    if (!host) return;
+    // R213：一次都没检索过时此前直接 return，副标题永远停在「统计加载中…」
+    if (!st.total) { host.textContent = "暂无检索记录"; return; }
     const zero = (st.zero_queries || []).map((z) =>
       `<span class="badge" style="--b-c:#f87171;margin:2px" title="出现 ${z.count} 次">${esc(z.query)} ×${z.count}</span>`).join("");
     host.innerHTML = `<b>${st.rate}%</b> 命中（${st.hit}/${st.total}）

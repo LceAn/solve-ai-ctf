@@ -1,6 +1,7 @@
 /* 📶 连接监控 */
 import { $, esc } from "../ui.js";
 import { api } from "../api.js";
+import { agentStatusLabel } from "../events.js";
 
 export async function renderConnections() {
   const host = document.getElementById("connectionsBody");
@@ -30,7 +31,7 @@ export async function renderConnections() {
       <td>${a.online
         ? `<span class="badge" style="--b-c:#34d399">在线</span> <span class="muted">${esc(a.last_seen_ago)}</span>`
         : `<span class="badge" style="--b-c:#64748b">离线</span> <span class="muted">${esc(a.last_seen_ago)}</span>`}</td>
-      <td>${esc(a.status_display || "")}${a.current_slug ? ` · ${esc(a.current_slug)}` : ""}</td>
+      <td>${esc(agentStatusLabel(a.status_display || a.status))}${a.current_slug ? ` · ${esc(a.current_slug)}` : ""}</td>
     </tr>`;
 
   host.innerHTML = `

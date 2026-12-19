@@ -419,8 +419,7 @@ class RoutesMixin:
                     "tag": a.get("tag"), "name": a.get("name"), "label": a.get("label", ""),
                     "status_display": a.get("status_display", a.get("status")),
                     "current_slug": a.get("current_slug", ""),
-                    "last_seen_ago": (str(a.get("last_seen_minutes", "?")) + "m 前")
-                    if a.get("last_seen_minutes", -1) >= 0 else "?",
+                    "last_seen_ago": wb_monitor.ago_minutes(a.get("last_seen_minutes")),
                     "online": a.get("last_seen_minutes", 99) < 15,
                 } for a in agents_active]
                 snap["agents_online"] = sum(1 for a in snap["agents"] if a["online"])
@@ -624,11 +623,9 @@ class RoutesMixin:
                 return self._json(payload)
             if route == "/api/resources":
                 q = qs.get("q", "")
-                if not q:
-                    # 未给关键词是"还没搜"而非错误：返回空结果，前端不必走错误分支
-                    return self._json({"query": "", "hits": [], "count": 0,
-                                       "note": "missing q"})
                 comp = resolve_competition(qs.get("dir", ""))
+                # R213：没有关键词 = 浏览全部（kb_search resources ""），不再直接返回空——
+                # 页面空态写着「点击『全部』浏览所有资源」，此前点了也还是空的
                 argv = [_core.SCRIPTS_DIR / "kb_search.py", "resources", q,
                         "--kind", qs.get("kind", "all"),
                         "--top", str(int(qs.get("top", 20))),

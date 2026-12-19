@@ -631,7 +631,7 @@ def main() -> int:
               and r.get("demo") is True, str(r)[:200])
         demo_tid = r.get("task", {}).get("id", "")
         demo_tail = {}
-        for _ in range(20):
+        for _ in range(60):        # R213：原为 20×0.5s；机器忙时抓题 / 对接代理 10 秒内跑不完会假红
             time.sleep(0.5)
             st, demo_tail = http_get(port, f"/api/task/tail?id={demo_tid}")
             if demo_tail.get("task", {}).get("status") in {"done", "failed"}:
@@ -860,7 +860,7 @@ def main() -> int:
         st, r = http_post_json(port, "/api/agent/start", {"dir": "wbtest", "kind": "platform"})
         check("platform agent start", st == 200 and r.get("ok") is True, str(r)[:200])
         pid_ = r["task"]["id"]
-        for _ in range(20):
+        for _ in range(60):        # R213：原为 20×0.5s；机器忙时抓题 / 对接代理 10 秒内跑不完会假红
             time.sleep(0.5)
             st, r = http_get(port, f"/api/task/tail?id={pid_}")
             if "PLATFORM DONE" in (r.get("output") or ""):
@@ -884,7 +884,7 @@ def main() -> int:
         st, r = http_post_json(port, "/api/agent/start", {"dir": "wbtest", "kind": "fetch"})
         check("fetch agent start", st == 200 and r.get("ok") is True, str(r)[:200])
         fid = r["task"]["id"]
-        for _ in range(20):
+        for _ in range(60):        # R213：原为 20×0.5s；机器忙时抓题 / 对接代理 10 秒内跑不完会假红
             time.sleep(0.5)
             st, r = http_get(port, f"/api/task/tail?id={fid}")
             if "FETCH DONE" in (r.get("output") or ""):
@@ -906,7 +906,7 @@ def main() -> int:
               str([c["slug"] for c in comp_view2["challenges"]]))
         fid = r["task"]["id"]
         fetch_out = ""
-        for _ in range(20):
+        for _ in range(60):        # R213：原为 20×0.5s；机器忙时抓题 / 对接代理 10 秒内跑不完会假红
             time.sleep(0.5)
             st, td = http_get(port, f"/api/task/tail?id={fid}")
             fetch_out = td.get("output", "")
@@ -931,7 +931,7 @@ def main() -> int:
         st, r = http_post_json(port, "/api/agent/start", {"dir": "wbtest", "kind": "fetch"})
         check("fetch re-run accepted", st == 200 and r.get("ok") is True, str(r)[:200])
         fid2 = r["task"]["id"]
-        for _ in range(20):
+        for _ in range(60):        # R213：原为 20×0.5s；机器忙时抓题 / 对接代理 10 秒内跑不完会假红
             time.sleep(0.5)
             st, r = http_get(port, f"/api/task/tail?id={fid2}")
             if "FETCH DONE" in (r.get("output") or ""):
@@ -2950,14 +2950,21 @@ def main() -> int:
 
         # 提交阶段的确定性演练（子进程与 sleep 换成假的）：置信高的先提、限速就等、
         # 要等太久的不等、每轮上限把其余留到下轮
-        def add_case(slug, status):
+        def add_case(slug, status, note=None):
             d = live / "cases" / slug
             d.mkdir(parents=True, exist_ok=True)
-            (d / "case.json").write_text(json.dumps({"slug": slug, "candidates": [
-                {"id": "C0001", "value": f"flag{{wb_live_{slug}_0009}}", "status": status}]}),
+            cand = {"id": "C0001", "value": f"flag{{wb_live_{slug}_0009}}", "status": status}
+            if note:
+                cand["validation"] = [{"time": "2026-12-01T00:00:00+00:00", "status": "validated", "note": note}]
+            (d / "case.json").write_text(json.dumps({"slug": slug, "candidates": [cand]}),
                 encoding="utf-8")
-        add_case("ld", "validated")      # 上一轮留下的（rank 2）
-        add_case("le", "unverified")     # 本轮新验证，只过默认格式（rank 1）
+        add_case("ld", "validated", "flag-agent: 匹配题目 flag 正则")   # 猎手上一轮留下的（rank 2）
+        add_case("le", "unverified")                                    # 本轮新验证，只过默认格式（rank 1）
+        add_case("lf", "validated", "人工校验")                         # 人工点过「校验通过」——不归猎手管
+
+        def asked(calls, slug):
+            """提交器有没有被叫去处理某一题（dry-run 或 --live 都算）。"""
+            return any("--challenge" in c and c[c.index("--challenge") + 1] == slug for c in calls)
 
         def drill(dry_answers, max_live):
             calls, sleeps, state = [], [], {"dry": 0}
@@ -2995,6 +3002,11 @@ def main() -> int:
         check("R212 an exhausted window is not mistaken for a short wait",
               res == (1, 1) and sleeps == [] and live_flags_of(calls) == ["flag{wb_live_le_0009}"],
               f"res={res} sleeps={sleeps} live={live_flags_of(calls)}")
+        # R213：上届比赛留下的、人工/求解代理验证过的候选——页面开关开着时再点一次猎手，
+        # 不该把它们翻出来实提；只有猎手自己验证过、上一轮没提成的才接续
+        check("R213 human-validated candidates are never auto-submitted by the hunter",
+              not asked(calls, "lf") and asked(calls, "ld") and asked(calls, "le"),
+              str([c for c in calls if "--challenge" in c])[:300])
         routes_src = (HERE / "wb_routes.py").read_text(encoding="utf-8")
         check("R212 server passes the page's switch to the hunter explicitly",
               '"--autosubmit" if enabled else "--no-autosubmit"' in routes_src)
@@ -3031,6 +3043,60 @@ def main() -> int:
             else:
                 os.environ[k] = v
         judge.shutdown()
+
+        # F.18 R213：逐页检视后的修复——事件人话化、AI 看板时间窗、资源库浏览、任务页首屏状态
+        print("== R213：事件文案 / 看板时间窗 / 资源库浏览 / 任务页首屏 ==")
+        sse_src = (HERE / "static" / "sse.js").read_text(encoding="utf-8")
+        tl_row = sse_src.split("export function tlItemHtml")[1].split("\n}\n")[0]
+        check("R213 timeline row shows kind name + specifics, not the same sentence twice",
+              "evLabel(" not in tl_row and "evKindLabel(e.kind)" in tl_row and "evDetail(e)" in tl_row,
+              tl_row[:200])
+        for name in ("pipeline.js", "board2.js", "timeline.js", "detail.js"):
+            src = (HERE / "static" / "views" / name).read_text(encoding="utf-8")
+            check(f"R213 {name} uses the shared event vocabulary",
+                  'from "../events.js"' in src and "EVENT_LABEL" not in src
+                  and "function evLabel(" not in src, name)
+        b2_src = (HERE / "static" / "views" / "board2.js").read_text(encoding="utf-8")
+        ev_colors = b2_src.split("const EV_COLORS = {")[1].split("};")[0]
+        check("R213 AI board colours are keyed by real event kinds",
+              'attempt_added: "#4e7cc0"' in ev_colors and "candidate_status_changed" in ev_colors
+              and "attempt_logged" not in ev_colors and "candidate_found" not in ev_colors, ev_colors[:200])
+        idx_src = (HERE / "static" / "index.html").read_text(encoding="utf-8")
+        check("R213 AI board offers an all-time window",
+              '<option value="all">全部时间</option>' in idx_src and "hours=all" in b2_src)
+        st, r = http_get(port, "/api/board?dir=wbtest&hours=all")
+        check("R213 board API: hours=all means no window and reports the activity span",
+              st == 200 and r.get("window_hours") == 0 and "oldest" in r and "newest" in r, str(r)[:160])
+        st, r = http_get(port, "/api/board?dir=wbtest&hours=notanumber")
+        check("R213 board API: bad hours fall back to 24h", st == 200 and r.get("window_hours") == 24)
+
+        # 资源库：没有关键词 = 浏览全部（此前直接返回空，页面空态却写着「点击『全部』浏览」）
+        st, r = http_get(port, "/api/resources?dir=wbtest")
+        kinds = sorted({h.get("kind") for h in r.get("hits", [])})
+        wps = [h for h in r.get("hits", []) if h.get("kind") == "writeup"]
+        check("R213 resources API: no query lists everything instead of an empty page",
+              st == 200 and r.get("browse") is True and "reference" in kinds and "external" in kinds and bool(wps),
+              f"kinds={kinds}")
+        check("R213 resources API: per-challenge writeups are listed with a readable path",
+              any(h.get("rel") == "cases/testc/WRITEUP.md" for h in wps), str([h.get("rel") for h in wps]))
+        r = subprocess.run([sys.executable, str(SCRIPTS / "kb_search.py"), "resources", "writeup",
+                            "--kind", "writeup", "--comp-dir", str(comp)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        found = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+        check("R213 resource search reaches per-challenge writeups",
+              any(h.get("source") == "WRITEUP.md" for h in found.get("hits", [])), r.stdout[-200:])
+
+        import wb_monitor as _mon_r213
+        check("R213 heartbeat ages are human-sized",
+              _mon_r213.ago_minutes(55543) == "38 天前" and _mon_r213.ago_minutes(140) == "2 小时前"
+              and _mon_r213.ago_minutes(-1) == "?" and _mon_r213.ago_minutes(None) == "?")
+        tasks_src = (HERE / "static" / "views" / "tasks.js").read_text(encoding="utf-8")
+        check("R213 tasks page fetches full data on first load (button state + readiness were skipped before)",
+              "let revReady = false" in tasks_src
+              and 'revReady ? (localStorage.getItem("wb.tasksrev")' in tasks_src)
+        detail_src = (HERE / "static" / "views" / "detail.js").read_text(encoding="utf-8")
+        check("R213 challenge picker shows a placeholder instead of the first challenge",
+              "选择一道题进入工作区" in detail_src and "picker-hint" not in detail_src)
 
         httpd.shutdown()
         print(f"\n结果：{PASS} 通过 / {FAIL} 失败")

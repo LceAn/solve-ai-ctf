@@ -338,8 +338,17 @@ def board_data(qs: dict) -> dict:
     comp = resolve_competition(qs.get("dir", ""))
     if not comp or not comp.is_dir():
         raise ValueError("unknown competition")
-    hours = max(1, min(int(qs.get("hours", 24)), 24 * 30))
-    cutoff = time.time() - hours * 3600
+    # R213：hours=all（或 0）= 不限时间窗。比赛结束一个月后回来复盘，30 天上限内永远是空图
+    raw = str(qs.get("hours", "24")).strip().lower()
+    all_time = raw in ("all", "0", "")
+    if all_time:
+        hours, cutoff = 0, 0.0
+    else:
+        try:
+            hours = max(1, min(int(raw), 24 * 30))
+        except ValueError:
+            hours = 24
+        cutoff = time.time() - hours * 3600
 
     def parse_ts(value):
         try:
@@ -435,7 +444,12 @@ def board_data(qs: dict) -> dict:
                               "status": st,
                               "points": ch.get("points"),
                               "hypotheses": (ch.get("case") or {}).get("hypotheses") or 0})
+    # R213：最早 / 最晚活动时间——不限时间窗时前端据此定横轴范围（否则右半边全是空白）
+    stamps = [e["ts"] for l in lanes if l["kind"] == "challenge" for e in l["events"]]
+    stamps += [l["start"] for l in lanes if l["kind"] == "task" and l.get("start")]
+    oldest, newest = (min(stamps), max(stamps)) if stamps else (0, 0)
     return {"lanes": lanes, "window_hours": hours, "now": now,
+            "oldest": oldest, "newest": newest,
             "agents": sorted(agents.values(), key=lambda x: -x["running"] or -x["total"]),
             "unclaimed": unclaimed}
 

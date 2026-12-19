@@ -7,6 +7,16 @@ import { agentColor } from "./board2.js";
 export const TaskUI = { selected: null, timer: null };
 
 let deepLinkHandled = false;
+// R213：页面加载后的第一次请求不带 rev。否则服务端按「没变化」返回 tasks:null，下面的就绪清单与
+// 按钮禁用整段被跳过——没配置命令时「启动」按钮看起来也是可点的
+let revReady = false;
+
+// 就绪清单的一行：ok = 可用；warn = 处理后才可用；off = 可选功能未启用
+function readyRow(state, name, text) {
+  const icon = state === "ok" ? "✓" : state === "warn" ? "!" : "–";
+  return `<div class="rdy-row rdy-${state}" title="${esc(text.replace(/<[^>]+>/g, ""))}">
+    <span class="rdy-ic">${icon}</span><b>${esc(name)}</b><span class="rdy-txt">${text}</span></div>`;
+}
 
 function handleTaskDeepLink() {
   if (deepLinkHandled) return;
@@ -37,10 +47,11 @@ export async function renderTasks() {
   let data;
   try {
     // R89：带 rev 轻量轮询——存储未变时服务端返回 tasks:null，跳过重渲染
-    const prevRev = localStorage.getItem("wb.tasksrev") || "";
+    const prevRev = revReady ? (localStorage.getItem("wb.tasksrev") || "") : "";
     data = await api(`/api/tasks${prevRev ? `?rev=${encodeURIComponent(prevRev)}` : ""}`);
     if (data.tasks === null) { if (TaskUI.timer) clearTimeout(TaskUI.timer);
       TaskUI.timer = setTimeout(renderTasks, 1500); return; }
+    revReady = true;
     if (data.rev) localStorage.setItem("wb.tasksrev", data.rev);
   }
   catch (e) { $("#taskAgentState").textContent = "任务服务不可用：" + e.message; return; }
@@ -48,9 +59,11 @@ export async function renderTasks() {
   taskStart.disabled = !data.agent_cmd;
   taskStart.title = data.agent_cmd ? "使用 server 配置的命令模板启动求解任务" : "启动 server 时加 --agent-cmd，或设置 WB_AGENT_CMD";
   taskStart.textContent = data.agent_cmd ? "启动" : "启动（需配置命令）";
-  $("#taskAgentState").innerHTML = data.agent_cmd
-    ? "✓ 已配置求解命令模板"
-    : "⚠ 未配置真实命令模板：启动 server 时加 <code>--agent-cmd \"...\"</code>（占位符 {prompt_file} {case_dir}）；可先运行下方演示 Agent";
+  // R213：三项前提做成「就绪清单」。此前是三段小字警告堆在一起，首次进来不知道该先做什么
+  const agentRow = readyRow(data.agent_cmd ? "ok" : "warn", "求解命令",
+    data.agent_cmd ? "已配置，可以直接启动"
+                   : "未配置——启动 server 时加 <code>--agent-cmd \"...\"</code>（占位符 {prompt_file} {case_dir}）；在此之前可以先运行下方的演示 Agent");
+  $("#taskAgentState").innerHTML = `<div class="rdy-list">${agentRow}</div>`;
   const demoBtn = $("#taskDemo");
   if (demoBtn) {
     demoBtn.disabled = data.demo_agent === false || !chs.length;
@@ -58,15 +71,17 @@ export async function renderTasks() {
   }
   // 沙箱状态（Docker + 镜像）
   api("/api/sandbox").then((s) => {
-    const gw = s.upstream_configured
-      ? (s.gateway ? `✓ 网关开启（已发令牌 ${s.gateway_tokens}，流量 ${(s.gateway_bytes / 1024).toFixed(1)}K）`
-                   : "网关未开启（可按任务开启）")
-      : "⚠ 网关未配置上游（WB_UPSTREAM_BASE + " + (s.upstream_key_env || "OPENAI_API_KEY") + "）";
-    $("#sandboxState").innerHTML = (s.docker_ok
+    const docker = s.docker_ok
       ? (s.image_ok
-          ? `✓ Docker ${esc(s.docker_ver)} · 按类别选镜像（${Object.keys(s.images || {}).length} 类） · 网络默认 <code>${esc(s.network)}</code>`
-          : `⚠ Docker ${esc(s.docker_ver)} 正常，但镜像 <code>${esc(s.image)}</code> 未构建（到「环境」页构建，或见 docker/README.md）`)
-      : `⚠ Docker 引擎没有在运行：沙箱执行不可用 —— ${esc(s.docker_hint || "请先启动 Docker Desktop")}`) + `<br>模型网关：${gw}`;
+          ? ["ok", `Docker ${esc(s.docker_ver)} · 按类别选镜像（${Object.keys(s.images || {}).length} 类） · 网络默认 <code>${esc(s.network)}</code>`]
+          : ["warn", `Docker ${esc(s.docker_ver)} 正常，但镜像 <code>${esc(s.image)}</code> 未构建——到「环境」页构建，或见 docker/README.md`])
+      : ["off", `引擎没有在运行，沙箱执行不可用——${esc(s.docker_hint || "请先启动 Docker Desktop")}。不用沙箱（宿主直跑）可以忽略`];
+    const gw = s.upstream_configured
+      ? (s.gateway ? ["ok", `已开启（已发令牌 ${s.gateway_tokens}，流量 ${(s.gateway_bytes / 1024).toFixed(1)}K）`]
+                   : ["off", "上游已配置，派发任务时按需勾选"])
+      : ["off", `未配置上游（${esc(s.upstream_key_env || "OPENAI_API_KEY")}）——容器里的 AI 要调模型时才需要`];
+    // 三行同属一张清单：求解命令 → Docker 沙箱 → 模型网关（沙箱状态取不到时只留第一行）
+    $("#taskAgentState").innerHTML = `<div class="rdy-list">${agentRow}${readyRow(docker[0], "Docker 沙箱", docker[1])}${readyRow(gw[0], "模型网关", gw[1])}</div>`;
   }).catch(() => {});
   const list = $("#taskList");
   const rows = data.tasks.filter((t) => !S.dir || t.dir === S.dir);

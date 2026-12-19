@@ -2,6 +2,8 @@
 import { S } from "../state.js";
 import { $, $$, esc, toast, copyText } from "../ui.js";
 import { api } from "../api.js";
+import { openModal, closeModal } from "../ui.js";
+import { mdRender } from "../md.js";
 
 let PROMPT_BUFFER = "";
 
@@ -54,21 +56,14 @@ export async function renderResources() {
       $("#pbClose").onclick = closeModal;
     });
   };
-  if (S.resQ || S.resKind !== "all") doSearch();
-  else showInitial();
-}
-
-function showInitial() {
-  $("#resResults").innerHTML = `<div class="empty"><div class="big">🔗</div>
-    <strong>资源库</strong>
-    <div class="muted">输入关键词检索 references / writeup / 外部链接，<br>或点击「全部」浏览所有资源</div></div>`;
+  // R213：一进来就列出全部资源。此前没有关键词就摆一个空态，还写着「点击『全部』浏览」——
+  // 「全部」本来就选着，再点一下还是同一个空态
+  doSearch();
 }
 
 async function doSearch() {
   const results = $("#resResults");
   const q = (S.resQ || "").trim();
-  if (!q && S.resKind === "all") { showInitial(); return; }
-  if (!q) { results.innerHTML = "<p class='muted'>请输入搜索关键词。</p>"; return; }
   results.innerHTML = `<div class="res-grid">${Array.from({ length: 4 }, () => `<div class="skeleton skeleton-card" style="height:120px"></div>`).join("")}</div>`;
   try {
     const r = await api(`/api/resources?q=${encodeURIComponent(q)}&kind=${S.resKind}&dir=${encodeURIComponent(S.dir || "")}`);
@@ -88,31 +83,45 @@ function renderResults(r, q) {
     external_kb: { color: "var(--orange)", label: "外部库" },
   };
   results.innerHTML = hits.length ? `
-    <div class="muted" style="margin:0 0 12px">${r.count || hits.length} 条命中（kind=${esc(S.resKind)}）</div>
+    <div class="muted" style="margin:0 0 12px">${r.browse
+      ? `共 ${hits.length} 条资源（输入关键词可检索正文）`
+      : `${hits.length} 条命中${S.resKind !== "all" ? ` · 类型：${esc(kindMeta[S.resKind]?.label || S.resKind)}` : ""}`}</div>
     <div class="res-grid">
       ${hits.map((h) => {
         const km = kindMeta[h.kind] || { color: "var(--muted)", label: h.kind || "?" };
-        const title = h.title || h.file || h.source || h.url || "未命名";
+        // 浏览模式 line 是「哪道题 · 哪份文档」，直接当标题；检索模式仍用文件名
+        const title = h.title || (r.browse ? h.line : "") || h.file || h.source || h.url || "未命名";
         const snippet = (h.context || []).join("\n").slice(0, 280);
-        const isExternal = h.kind === "external";
-        const href = isExternal ? h.url : null;
-        const fileLabel = h.file || h.source;
+        // R213：外链的地址在 source 里（此前只读不存在的 h.url，「打开」按钮从不显示）
+        const href = h.kind === "external" && /^https?:\/\//.test(String(h.source || h.url)) ? (h.source || h.url) : null;
+        const fileLabel = h.file || (r.browse ? "" : h.source);
         return `<div class="res-card" style="--oc:${km.color}">
           <div class="res-kind">${esc(km.label)}</div>
           <div class="res-title">${esc(title)}</div>
           ${h.category ? `<div class="res-meta">分类：${esc(h.category)}</div>` : ""}
           ${snippet ? `<pre class="res-snippet">${esc(snippet)}</pre>` : ""}
           <div class="res-meta">${fileLabel ? `📄 ${esc(fileLabel)}:${h.line_no ?? h.line ?? ""}` : ""}
-            ${h.score !== undefined ? ` · score=${h.score}` : ""}</div>
+            ${!r.browse && h.score !== undefined ? ` · score=${h.score}` : ""}</div>
           <div class="res-actions">
             <button class="small" data-prompt="${esc(title + (snippet ? "\n" + snippet : ""))}" aria-label="加入提示词">＋ 提示词</button>
+            ${h.rel && h.kind === "writeup" ? `<button class="small" data-read="${esc(h.rel)}" data-title="${esc(title)}">📄 阅读</button>` : ""}
             ${href ? `<a href="${esc(href)}" target="_blank" rel="noreferrer" class="small" style="display:inline-block;padding:3px 10px;font-size:12px;border-radius:7px;background:var(--bg4);border:1px solid var(--border2);color:var(--fg)">打开 ↗</a>` : ""}
           </div>
         </div>`;
       }).join("")}
     </div>` : `<div class="empty"><div class="big">🔎</div>
       <strong>没有命中</strong>
-      <div class="muted">试试更宽泛的关键词，或切换 kind 到「全部」</div></div>`;
+      <div class="muted">试试更宽泛的关键词，或把资源类型切到「全部」</div></div>`;
+  // R213：比赛里的 writeup 直接弹窗阅读（此前只能看到三行摘要）
+  $$("#resResults [data-read]").forEach((b) => b.onclick = async () => {
+    try {
+      const f = await api(`/api/file?dir=${encodeURIComponent(S.dir || "")}&path=${encodeURIComponent(b.dataset.read)}`);
+      openModal(`<h3 id="modalTitle">${esc(b.dataset.title)}</h3>
+        <div class="md" style="max-height:70vh;overflow:auto">${mdRender(f.content || "")}</div>
+        <div class="row" style="margin-top:10px"><button class="small" id="resReadClose">关闭</button></div>`);
+      $("#resReadClose").onclick = closeModal;
+    } catch (e) { toast(`读取失败：${e.message}`, "err"); }
+  });
   $$("#resResults [data-prompt]").forEach((b) => b.onclick = () => {
     const text = b.dataset.prompt;
     PROMPT_BUFFER += (PROMPT_BUFFER ? "\n\n---\n" : "") + text;

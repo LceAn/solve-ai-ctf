@@ -5,6 +5,8 @@ import { api, post, authHeaders, apiFetch } from "../api.js";
 import { statusLabel, catColor, statusColor } from "./board.js";
 import { openSubmitModal } from "./flags.js";
 import { imageBadge, dockerStateLabel } from "./env.js";
+// R213：事件文案（原 detail.js / sse.js / pipeline.js 各有一份且互相不全）收敛到 events.js
+import { evLabel } from "../events.js";
 import { doAction, loadCase, loadCompetition, refreshCase, setTab } from "../app.js";
 
 export const DETAIL_TABS = [
@@ -94,12 +96,25 @@ export function renderDetailPicker() {
     </label>
     <label class="picker-field picker-field-wide"><span class="picker-label muted">题目</span>
       <select id="pickChall" class="pick-select pick-chall">
+        ${S.slug ? "" : "<option value=\"\" selected>— 选择一道题进入工作区 —</option>"}
         ${filtered.map((c) => `<option value="${esc(c.slug)}" ${c.slug === S.slug ? "selected" : ""}>
           ${esc(c.name)} · ${esc(c.category)} · ${c.points ?? "?"}分 · ${esc(statusLabel(c.case?.status || "no_case"))}</option>`).join("")
-        || "<option value=''>（该方向暂无题目）</option>"}
+        || (S.slug ? "" : "<option value=''>（该方向暂无题目）</option>")}
       </select>
-    </label>
-    ${S.slug ? "" : `<span class="picker-hint muted">← 选择题目进入工作区</span>`}`;
+    </label>`;
+  // R213：此前没选题时下拉默认停在第一道题、页面却还是列表，旁边再挂一句「← 选择题目进入工作区」；
+  // 当前题被方向筛选滤掉时，下拉也会跳到别的题而工作区还是原来那道
+  const pickChall = $("#pickChall");
+  if (S.slug && !filtered.some((c) => c.slug === S.slug)) {
+    const cur = chs.find((c) => c.slug === S.slug);
+    if (cur) {
+      const opt = document.createElement("option");
+      opt.value = cur.slug;
+      opt.textContent = `${cur.name} · ${cur.category} · ${cur.points ?? "?"}分 · ${statusLabel(cur.case?.status || "no_case")}（其它方向）`;
+      opt.selected = true;
+      pickChall.prepend(opt);
+    }
+  }
   $("#pickCat").onchange = (e) => {
     localStorage.setItem("wb.pickCat", e.target.value);
     renderDetail();
@@ -589,31 +604,6 @@ function agentOf(rec, textField) {
 }
 let collabView = localStorage.getItem("wb.collabView") || "lanes";
 
-/* R197：事件人话化——detail 字段转可读句 */
-export function evLabel(e) {
-  const d = e.detail || {};
-  const who = d.agent ? `[${d.agent}] ` : "";
-  switch (e.kind) {
-    case "status_changed":
-      return `${who}状态 ${d.old || "?"} → ${d.new || "?"}${d.reason ? "（" + d.reason + "）" : ""}`;
-    case "attempt_added":
-      return `${who}尝试 ${d.attempt_id || ""} ${d.outcome ? "· " + d.outcome : ""}`;
-    case "hypothesis_added":
-      return `${who}新假设 ${d.hypothesis_id || ""}`;
-    case "evidence_added":
-      return `${who}新证据 ${d.evidence_id || ""}`;
-    case "candidate_added":
-      return `${who}新 flag 候选 ${d.candidate_id || ""}`;
-    case "candidate_status_changed":
-      return `${who}候选 ${d.candidate_id || ""}：${d.old || "?"} → ${d.new || "?"}`;
-    case "flag_scan":
-      return `${who}flag 扫描${d.candidate_count != null ? " · 新增 " + d.candidate_count + " 候选" : ""}`;
-    case "case_initialized":
-      return "case 初始化";
-    default:
-      return e.kind;
-  }
-}
 
 const FLAG_RE = /(flag\{[^}<\s]{2,100}\}|DASCTF\{[^}<\s]{2,100}\}|FLAG\{[^}<\s]{2,100}\})/g;
 function hiFlag(text) {

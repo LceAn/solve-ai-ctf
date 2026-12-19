@@ -3,6 +3,7 @@ import { S } from "../state.js";
 import { $, esc, toast } from "../ui.js";
 import { api } from "../api.js";
 import { loadCase, setTab } from "../app.js";
+import { evLabel } from "../events.js";
 
 /* 阶段与 case.json 的 status 对齐；顺序即解题推进方向 */
 const STAGES = [
@@ -24,12 +25,6 @@ const STATUS_LABEL = {
   new: "新建", triaged: "已分诊", in_progress: "进行中", blocked: "受阻",
   candidate_found: "候选已找到", solved: "已解", submitted: "已提交",
   closed: "已关闭", abandoned: "已放弃", invalid: "无效",
-};
-
-const EVENT_LABEL = {
-  case_initialized: "初始化", status_changed: "状态变更", hypothesis_added: "新假设",
-  attempt_logged: "新尝试", evidence_added: "新证据", candidate_found: "发现候选",
-  candidate_status_changed: "候选更新", flag_scan: "扫描 flag", docs_written: "写文档",
 };
 
 function relTime(iso) {
@@ -62,7 +57,7 @@ function cardHtml(ch, status, owner, isRunning) {
     (c.candidates || []).length ? `候选 ${c.candidates.length}` : "",
   ].filter(Boolean).join(" · ") || "尚无过程记录";
   const last = c.last_event
-    ? (EVENT_LABEL[c.last_event.kind] || c.last_event.kind)
+    ? evLabel(c.last_event)   // R213：此前只认 8 种且名字对不上，卡片上直接出现 attempt_added
     : (c.exists ? "" : "未初始化 case");
   const full = `${ch.name || ch.slug}｜${ch.category || "misc"}｜${nums}｜${relTime(c.updated_at)}`
     + (last ? " · " + last : "") + (owner ? `｜负责：${owner}` : "");

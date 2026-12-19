@@ -3,7 +3,8 @@
 
 自主流程：扫描全部 case → 对照 flag 正则自主校验 → 高置信候选自动 validated
 → （可选）自动提交：dry-run 通过即 --live，受每轮限额与 submitter 限速/去重保护。
-   已验证但还没提成的候选（上一轮超出上限/被限速，或人工点过「校验通过」）下一轮继续提。
+   猎手自己验证但还没提成的候选（上一轮超出上限/被限速）下一轮继续提；
+   人工或求解代理验证过的不自动提，仍由人在页面上逐枚放行。
 
 用法：
     python flag_hunter.py <comp_dir> [--autosubmit-config cfg.json] [--max-live 3] [--no-autosubmit]
@@ -30,6 +31,7 @@ DENYLIST = ("flag{test", "flag{xxx", "flag{fake", "flag{example", "flag{flag",
 
 RATE_WAIT_RE = re.compile(r"rate limit: wait ([0-9.]+)s")
 MAX_RATE_WAIT = 60.0     # 限速等待上限（秒）：要等更久的留待下轮，不在一轮里干等
+HUNTER_NOTE = "flag-agent:"   # 猎手验证候选时写进 validation 备注的前缀（ hunter_validated 据此识别）
 
 
 def log(msg: str) -> None:
@@ -84,6 +86,13 @@ def _tail(proc) -> str:
     return ((proc.stderr or "").strip() or (proc.stdout or "").strip())
 
 
+def hunter_validated(cand: dict) -> bool:
+    """这条候选的「可提交」是不是猎手自己给的（最近一条验证记录的备注以 HUNTER_NOTE 开头）。"""
+    notes = [str(v.get("note") or "") for v in cand.get("validation") or []
+             if isinstance(v, dict) and v.get("status") == "validated"]
+    return bool(notes) and notes[-1].startswith(HUNTER_NOTE)
+
+
 def collect_cases(comp: Path) -> list[tuple[Path, dict]]:
     cases = []
     cases_dir = comp / "cases"
@@ -124,10 +133,12 @@ def hunt_round(comp: Path, auto: bool, max_live: int) -> tuple[int, int]:
         for cand in case.get("candidates", []):
             val = str(cand.get("value", ""))
             if cand.get("status") == "validated":
-                # R212：此前已验证但还没提成的（上一轮受每轮上限/限速所限，或人工点过
-                # 「校验通过」）照常进名单——否则「留待下轮」是空话，关着自动提交时扫出
-                # 的 flag 之后开了也永远不会再提
-                pool.append((2, slug, cand.get("id", ""), val))
+                # R212：此前已验证但还没提成的（上一轮受每轮上限/限速所限）照常进名单——
+                # 否则「留待下轮」是空话。
+                # R213：只接续猎手自己验证过的。人工 / 求解代理点过「校验通过」不等于同意
+                # 自动实提（上届比赛留下的旧候选更不该在下一次扫描时被翻出来提交）
+                if hunter_validated(cand):
+                    pool.append((2, slug, cand.get("id", ""), val))
                 continue
             if cand.get("status") != "unverified":
                 continue
@@ -147,7 +158,7 @@ def hunt_round(comp: Path, auto: bool, max_live: int) -> tuple[int, int]:
                 log(f"[flag-agent]   跳过 {slug}/{cand.get('id')}：{why}")
                 continue
             r = run([SCRIPTS / "case_manager.py", "candidate", d, cand["id"],
-                     "validated", "--note", f"flag-agent: {why}"])
+                     "validated", "--note", f"{HUNTER_NOTE} {why}"])
             if r.returncode == 0:
                 log(f"[flag-agent] ✓ {slug}/{cand['id']} validated：{val}（{why}）")
                 pool.append((rank, slug, cand["id"], val))

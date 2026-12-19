@@ -158,18 +158,16 @@ def search_resources(query: str, category: str | None, kind: str,
 
     # 2. docs/*.md（writeup）
     if kind in ("all", "writeup") and comp_dir is not None:
-        docs_dir = comp_dir / "docs"
-        if docs_dir.is_dir():
-            for path in sorted(docs_dir.glob("*.md")):
-                lines = path.read_text(encoding="utf-8").splitlines()
-                for index, line in enumerate(lines):
-                    value = score_line(line, words, line.lstrip().startswith("#"))
-                    if value <= 0:
-                        continue
-                    start = max(0, index - context_lines)
-                    end = min(len(lines), index + context_lines + 1)
-                    hits.append(Hit(value, path, index + 1, line, lines[start:end],
-                                    kind="writeup", source=path.name))
+        for path in _writeup_files(comp_dir):
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for index, line in enumerate(lines):
+                value = score_line(line, words, line.lstrip().startswith("#"))
+                if value <= 0:
+                    continue
+                start = max(0, index - context_lines)
+                end = min(len(lines), index + context_lines + 1)
+                hits.append(Hit(value, path, index + 1, line, lines[start:end],
+                                kind="writeup", source=path.name))
 
     # 3. links.json（external）
     if kind in ("all", "external") and LINKS_FILE.exists():
@@ -219,6 +217,86 @@ def search_resources(query: str, category: str | None, kind: str,
                                 kind="external_kb", source=path.name))
 
     return sorted(hits, key=lambda hit: (-hit.score, hit.kind, hit.source, hit.line_no))
+
+# 当作 writeup 索引的各题文档（R213：此前只索引比赛级 docs/*.md，各题的 writeup 在资源库里搜不到）
+WRITEUP_NAMES = ("WRITEUP.md", "writeup-draft.md", "summary.md")
+
+
+def _writeup_files(comp_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    docs_dir = comp_dir / "docs"
+    if docs_dir.is_dir():
+        files += sorted(docs_dir.glob("*.md"))
+    cases_dir = comp_dir / "cases"
+    if cases_dir.is_dir():
+        for name in WRITEUP_NAMES:
+            files += sorted(cases_dir.glob(f"*/{name}"))
+    return files
+
+
+def _first_heading(lines: list[str]) -> str:
+    for line in lines[:40]:
+        text = line.strip()
+        if text.startswith("#"):
+            return text.lstrip("#").strip()
+    return ""
+
+
+def _lead(lines: list[str]) -> list[str]:
+    """正文开头两三行，当卡片摘要（跳过标题行）。"""
+    return [x.strip() for x in lines[:15] if x.strip() and not x.startswith("#")][:3]
+
+
+def list_resources(kind: str, comp_dir: Path | None) -> list[dict]:
+    """资源库「浏览」：不带关键词时按文件列出。
+
+    此前没有关键词直接返回空，页面空态却写着「点击『全部』浏览所有资源」——点了也还是空的。
+    """
+    out: list[dict] = []
+    if kind in ("all", "reference"):
+        for path in sorted(REFERENCE_DIR.glob("*.md")):
+            if not searchable(path):
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            cats = sorted(cat for cat, names in CATEGORY_FILES.items() if path.name in names)
+            out.append({"path": str(path), "line_no": 1, "score": 0, "kind": "reference",
+                        "source": path.name, "line": _first_heading(lines) or path.stem,
+                        "context": _lead(lines), "category": "/".join(cats)})
+    if kind in ("all", "writeup") and comp_dir is not None:
+        for path in _writeup_files(comp_dir):
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            where = "比赛级" if path.parent.name == "docs" else path.parent.name
+            out.append({"path": str(path), "line_no": 1, "score": 0, "kind": "writeup",
+                        "source": path.name, "line": f"{where} · {path.name}",
+                        "context": _lead(lines), "category": "",
+                        "rel": path.relative_to(comp_dir).as_posix()})
+    if kind in ("all", "external") and LINKS_FILE.exists():
+        try:
+            links = json.loads(LINKS_FILE.read_text(encoding="utf-8"))
+            links = links.get("links", []) if isinstance(links, dict) else links
+        except (OSError, ValueError):
+            links = []
+        for link in links:
+            if not isinstance(link, dict) or not str(link.get("url", "")).startswith(("http://", "https://")):
+                continue
+            out.append({"path": str(LINKS_FILE), "line_no": 0, "score": 0, "kind": "external",
+                        "source": str(link.get("url")), "line": str(link.get("title") or link.get("url")),
+                        "context": [str(link["note"])] if link.get("note") else [],
+                        "category": str(link.get("category") or "")})
+    if kind in ("all", "external_kb") and EXTERNAL_KB_DIR and Path(EXTERNAL_KB_DIR).is_dir():
+        for path in sorted(Path(EXTERNAL_KB_DIR).rglob("*.md"))[:MAX_EXTERNAL_FILES]:
+            if path.name.endswith(IDX_SUFFIX):
+                continue
+            out.append({"path": str(path), "line_no": 1, "score": 0, "kind": "external_kb",
+                        "source": path.name, "line": path.relative_to(EXTERNAL_KB_DIR).as_posix(),
+                        "context": [], "category": ""})
+    return out
 
 
 def cmd_search(args) -> int:
@@ -297,6 +375,12 @@ def stats(last: int = 500) -> int:
 
 
 def cmd_resources(args) -> int:
+    if not (args.query or "").strip():
+        # R213：没有关键词 = 浏览全部，不是「还没搜」
+        listed = list_resources(args.kind, args.comp_dir)
+        print(json.dumps({"hits": listed, "count": len(listed), "browse": True},
+                         ensure_ascii=False, indent=2))
+        return 0
     hits = search_resources(args.query, args.category, args.kind, args.comp_dir,
                             max(0, args.context))[: max(1, args.top)]
     if not hits:

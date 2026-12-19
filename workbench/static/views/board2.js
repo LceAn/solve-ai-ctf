@@ -1,15 +1,19 @@
 /* ---------------- ②b AI 看板（多 Agent 泳道时间线，源自老 warroom v4） ---------------- */
 import { S } from "../state.js";
-import { TaskUI } from "./tasks.js";
+import { evKindLabel, evLabel, agentStatusLabel } from "../events.js";
+import { TaskUI, taskStatusLabel } from "./tasks.js";
+import { statusLabel } from "./board.js";
 import { setTab } from "../app.js";
 import { $, $$, esc, fmtTime, toast, openModal, closeModal } from "../ui.js";
 import { api, apiFetch, authHeaders, loginWithToken } from "../api.js";
 
 export const AGENT_PALETTE = ["#6b93d6", "#63b08c", "#b08ac0", "#c09a6b", "#7ba8b8", "#a085b8"];
 export // R54 原则05：图表色收敛到 3 系（蓝=过程 / 绿=成果 / 琥珀=里程碑），其余灰阶
+// R213：键名此前是 attempt_logged / candidate_found——都不是真实事件名，尝试与候选在图里
+// 一直落在灰色兜底色上
 const EV_COLORS = { hypothesis_added: "#5b8def", evidence_added: "#8189e0",
-  status_changed: "#5d6a84", attempt_logged: "#4e7cc0", candidate_found: "#45c48f",
-  case_initialized: "#8a94a8" };
+  status_changed: "#5d6a84", attempt_added: "#4e7cc0", candidate_status_changed: "#45c48f",
+  candidate_added: "#34b37a", case_initialized: "#8a94a8" };
 
 export function agentColor(name) {
   let h = 0;
@@ -25,8 +29,9 @@ if (!b2BusBound && typeof window !== "undefined") {
   b2BusBound = true;
   window.addEventListener("wb-event", (ev) => {
     const kind = ev.detail && ev.detail.kind;
-    if (["challenges_new", "status_changed", "attempt_logged", "candidate_found",
-         "case_initialized"].includes(kind)
+    if (["challenge_registered", "challenge_updated", "challenge_removed", "cases_synced",
+         "status_changed", "attempt_added", "hypothesis_added", "evidence_added",
+         "candidate_added", "candidate_status_changed", "case_initialized"].includes(kind)
         && localStorage.getItem("wb.tab") === "board2") {
       renderBoard2();
     }
@@ -84,7 +89,7 @@ export async function renderBoard2() {
       const d2 = window.__b2data;
       if (!d2) { toast("看板数据未就绪", true); return; }
       const lines = [`# ${S.comp?.name || S.dir} · AI 协作态势快照`, "",
-        `> ${new Date().toLocaleString("zh-CN")} · 时间窗 ${d2.window_hours}h`, ""];
+        `> ${new Date().toLocaleString("zh-CN")} · 时间窗 ${d2.window_hours ? d2.window_hours + "h" : "全部"}`, ""];
       lines.push("## Agents");
       for (const a of (d2.agents || [])) {
         lines.push(`- **${a.agent}**：⚡${a.running} 运行 · ✓${a.done} 完成 · ✗${a.failed} 失败` +
@@ -123,17 +128,27 @@ export async function renderBoard2() {
   }
   const hours = $("#boardHours")?.value || 24;
   wrap.innerHTML = "<p class='muted'>加载看板数据…</p>";
-  let d;
+  let d, fellBackFrom = "";
   try {
     d = await api(`/api/board?dir=${encodeURIComponent(S.dir)}&hours=${hours}`);
+    // R213：这个时间窗里什么都没有、但比赛有过活动——自动切到「全部时间」并说明原因。
+    // 此前最大只有 30 天，比赛结束一个月后回来看到的就是一张空图
+    if (hours !== "all" && !(d.lanes || []).length) {
+      const all = await api(`/api/board?dir=${encodeURIComponent(S.dir)}&hours=all`);
+      if ((all.lanes || []).length) {
+        d = all; fellBackFrom = hours;
+        if ($("#boardHours")) $("#boardHours").value = "all";
+      }
+    }
     window.__b2data = d;  // R74：供协作快照使用
   } catch (e) { wrap.innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`; return; }
+  const windowHours = $("#boardHours")?.value || hours;   // 回退后下拉已改成 all
   // R167：图例默认折叠，把首屏空间让给态势与名册
   legend.innerHTML = `<details class="b2-legend"><summary>图例（事件与任务颜色）</summary>
     <div style="margin-top:6px">${Object.entries(EV_COLORS).map(([k, c]) =>
-      `<span class="legend-dot" style="background:${c}"></span>${k}`).join("")}
-      <span class="legend-dot" style="background:var(--green)"></span>任务(running)
-      <span class="legend-dot" style="background:var(--gray)"></span>任务(ended)</div>
+      `<span class="legend-dot" style="background:${c}"></span>${esc(evKindLabel(k))}`).join("")}
+      <span class="legend-dot" style="background:var(--green)"></span>任务（进行中）
+      <span class="legend-dot" style="background:var(--gray)"></span>任务（已结束）</div>
   </details>`;
 
   // R106：Agent 网关面板（名册/认领/注册/吊销）
@@ -161,7 +176,7 @@ export async function renderBoard2() {
           ? (a.status_display === "offline"
               ? `<span class="badge" style="--b-c:#64748b">离线</span>`
               : `<span class="badge" style="--b-c:#34d399">活跃</span>${(a.status_display || a.status) && a.status_display !== "idle"
-              ? `<div class="muted" style="font-size:10px;margin-top:2px">${esc(a.status_display || a.status)}${a.current_slug ? " · " + esc(a.current_slug) : ""}</div>` : ""}`)
+              ? `<div class="muted" style="font-size:10px;margin-top:2px">${esc(agentStatusLabel(a.status_display || a.status))}${a.current_slug ? " · " + esc(a.current_slug) : ""}</div>` : ""}`)
           : (typeof a.last_seen_minutes === "number" && a.last_seen_minutes >= 0 && a.last_seen_minutes <= 60)
             ? `<span class="badge" style="--b-c:#d9a93f">空闲</span>`
             : `<span class="badge" style="--b-c:#94a3b8">离线</span>`;
@@ -353,7 +368,8 @@ export async function renderBoard2() {
     lanes = lanes.filter((l) => l.kind === "challenge" || l.agent === AGENT_FILTER);
   }
   if (!lanes.length) {
-    wrap.innerHTML = `<div class="panel"><p class='muted'>时间窗内（近 ${esc(hours)} 小时）没有题目事件或任务。
+    const win = windowHours === "all" ? "全部时间" : `近 ${esc(windowHours)} 小时`;
+    wrap.innerHTML = `<div class="panel"><p class='muted'>时间窗内（${win}）没有题目事件或任务。
       派发任务或在题目页登记假设/尝试后，这里会出现多 Agent 泳道。</p></div>`;
     return;
   }
@@ -370,7 +386,12 @@ export async function renderBoard2() {
   ordered.push(...orphan);
   lanes = ordered;
   const W = 1400, LBL = 210, ROW = 46, TOP = 34;
-  const t0 = d.now - d.window_hours * 3600, t1 = d.now;
+  let t0 = d.now - d.window_hours * 3600, t1 = d.now;
+  if (!d.window_hours && d.oldest) {
+    // 不限时间窗：横轴贴着活动范围、两侧各留 15 分钟；跨度不足 1 小时的撑到 1 小时
+    t0 = d.oldest - 900; t1 = Math.max(d.newest, d.oldest) + 900;
+    if (t1 - t0 < 3600) { const mid = (t0 + t1) / 2; t0 = mid - 1800; t1 = mid + 1800; }
+  }
   const x = (t) => LBL + ((t - t0) / (t1 - t0)) * (W - LBL - 30);
   const H = TOP + lanes.length * ROW + 16;
   const parts = [];
@@ -386,9 +407,10 @@ export async function renderBoard2() {
     const y = TOP + li * ROW;
     parts.push(`<line x1="0" y1="${y + ROW - 8}" x2="${W}" y2="${y + ROW - 8}" stroke="#141c30"/>`);
     // R73：泳道副标——题目带类别与事件数，任务带沙箱标记
+    // R213：副标题里的状态此前是原始标识符（solved / submitted / blocked）
     const sub = lane.kind === "task"
-      ? `task ${esc(lane.id)} · ${esc(lane.status)}${lane.sandbox ? " · 📦沙箱" : ""}`
-      : `${esc(lane.category || "")} · ${(lane.events || []).length} 事件 · ${esc(lane.status || "")}`;
+      ? `task ${esc(lane.id)} · ${esc(taskStatusLabel(lane.status))}${lane.sandbox ? " · 📦沙箱" : ""}`
+      : `${esc(lane.category || "")} · ${(lane.events || []).length} 事件 · ${esc(statusLabel(lane.status || ""))}`;
     parts.push(`<g data-lane-slug="${esc(lane.kind === "challenge" ? lane.id : (lane.slug || lane.id))}"
       ${lane.kind === "challenge" ? `data-goto-chall="${esc(lane.id)}" style="cursor:pointer"` : ""}>`);
     parts.push(`<text x="12" y="${y + 20}" fill="#e6edf3" font-size="12.5" font-weight="600">${esc(lane.label)}</text>`);
@@ -408,20 +430,29 @@ export async function renderBoard2() {
     } else {
       for (const ev of lane.events || []) {
         const cx = x(ev.ts), cy = y + 19;
-        const detail = typeof ev.detail === "string" ? ev.detail : JSON.stringify(ev.detail || {});
+        // R213：悬停提示此前是内部事件名 + 原始 JSON
         parts.push(`<circle cx="${cx}" cy="${cy}" r="4.5" fill="${EV_COLORS[ev.kind] || "#7a869c"}" opacity="0.8">
-          <title>${esc(ev.kind)} ${esc(fmtTime(new Date(ev.ts * 1000).toISOString()))}
-${esc(detail.slice(0, 140))}</title></circle>`);
+          <title>${esc(evKindLabel(ev.kind))} ${esc(fmtTime(new Date(ev.ts * 1000).toISOString()))}
+${esc(evLabel(ev).slice(0, 140))}</title></circle>`);
       }
     }
     parts.push("</g>");
   });
-  wrap.innerHTML = `<div class="swimlane-hint muted">← 左右滑动查看完整时间线 →</div>
+  let notice = "";
+  if (fellBackFrom) {
+    const gap = d.newest ? d.now - d.newest : 0;
+    const ago = gap >= 86400 ? `${Math.round(gap / 86400)} 天前` : `${Math.max(1, Math.round(gap / 3600))} 小时前`;
+    notice = `<div class="panel b2-window-note"><span class="muted">近 ${esc(fellBackFrom)} 小时没有活动，已切换到全部时间（最近活动在 ${ago}）。</span>
+      <button class="small" id="b2BackWindow">只看近 ${esc(fellBackFrom)} 小时</button></div>`;
+  }
+  wrap.innerHTML = `${notice}<div class="swimlane-hint muted">← 左右滑动查看完整时间线 →</div>
     <div class="swimlane" role="region" aria-label="AI 看板时间线，可横向滚动">
       <svg viewBox="0 0 ${W} ${H}" width="100%" style="min-width:900px">
         ${parts.join("")}</svg>
     </div>`;
   $("#boardHours").onchange = renderBoard2;
+  const backWin = $("#b2BackWindow");
+  if (backWin) backWin.onclick = () => { $("#boardHours").value = fellBackFrom; renderBoard2(); };
   $$("#boardWrap [data-goto-task]").forEach((g) => g.onclick = () => {
     TaskUI.selected = g.dataset.gotoTask;
     localStorage.setItem("wb.tab", "tasks");

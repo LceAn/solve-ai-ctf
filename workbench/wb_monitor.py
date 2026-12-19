@@ -48,7 +48,23 @@ def _fmt_ago(ts: float) -> str:
     s = max(0, int(time.time() - ts))
     if s < 60: return f"{s}s 前"
     if s < 3600: return f"{s // 60}m 前"
-    return f"{s // 3600}h 前"
+    if s < 86400: return f"{s // 3600}h 前"
+    return f"{s // 86400}d 前"
+
+
+def ago_minutes(minutes) -> str:
+    """心跳距今的人话（R213）：此前 38 天前离线显示成「55543m 前」"""
+    try:
+        m = int(minutes)
+    except (TypeError, ValueError):
+        return "?"
+    if m < 0:
+        return "?"
+    if m < 60:
+        return f"{m} 分钟前"
+    if m < 60 * 48:
+        return f"{m // 60} 小时前"
+    return f"{m // 1440} 天前"
 
 
 def snapshot() -> dict:
