@@ -1,6 +1,6 @@
 /* ---------------- ⑨ 训练进度仪表盘（非竞技排行榜） ----------------
  * 平台定位：CTF 解题训练系统。本视图不再展示多队伍排名/首血/动态评分竞争，
- * 而是聚合 operator 的训练进度：六维技能雷达 / 类别覆盖率 / 近 7 天活跃。
+ * 而是聚合执行者的训练进度：技能雷达 / 类别覆盖率 / 近 7 天活跃。
  * 数据源：/api/leaderboard 返回的 progress 字段（by_operator / by_category /
  * coverage / recent_activity / skill_axes / operator_skill）。
  */
@@ -10,11 +10,11 @@ import { api } from "../api.js";
 
 const SIX_AXES = ["crypto", "pwn", "web", "reverse", "misc", "forensics"];
 const CAT_ICON = {
-  crypto: "🔐", pwn: "💥", web: "🌐", reverse: "🔍", misc: "🧩", forensics: "🧬",
+  crypto: "🔐", pwn: "💥", web: "🌐", reverse: "🔍", misc: "🧩", forensics: "🧬", ai: "🤖",
 };
 const CAT_LABEL = {
   crypto: "Crypto", pwn: "Pwn", web: "Web", reverse: "Reverse",
-  misc: "Misc", forensics: "Forensics",
+  misc: "Misc", forensics: "Forensics", ai: "AI",
 };
 
 export async function renderLeaderboard() {
@@ -61,7 +61,10 @@ async function loadProgress() {
   const body = $("#leaderboardBody");
   if (!body || !S.dir) return;
   try {
-    const mode = localStorage.getItem("wb.lbMode") || "individual";
+    // R214：默认跟随「比赛管理 → 训练模式」；在这个页面手动切过页签则优先用手动选择。
+    // 此前比赛模式写进 competition.json 后没有任何地方读它，那个开关等于没接。
+    const mode = localStorage.getItem("wb.lbMode")
+      || (S.comp?.config?.mode === "team" ? "team" : "individual");
     const r = await api(`/api/leaderboard?dir=${encodeURIComponent(S.dir)}&mode=${mode}`);
     const tabs = document.querySelectorAll("#lbModeTabs [data-mode]");
     tabs.forEach((b) => {
@@ -86,13 +89,14 @@ function renderDashboard(body, progress) {
   const recent = progress.recent_activity || [];
   const skill = progress.operator_skill || {};
   const axes = progress.skill_axes?.length ? progress.skill_axes : SIX_AXES;
+  const localSolved = progress.sources?.local || 0;   // 本地解出、平台没有记录的题数（R214）
 
   if (!byOp.length) {
     body.innerHTML = `
       <div class="empty">
         <div class="big">📈</div>
-        <strong>训练进度尚未建立</strong>
-        <div class="muted">第一个 live accepted 提交后将在这里生成你的技能雷达与覆盖率统计。</div>
+        <strong>还没有解出的题</strong>
+        <div class="muted">已注册 ${coverage.total_challenges} 题，解出 0 题。解出题目（或平台接受提交）后，这里会生成技能雷达与覆盖率统计。</div>
         <button id="lbRefreshEmpty" class="small" style="margin-top:10px" aria-label="重新检查训练进度">重新检查</button>
       </div>
       <div class="lb-layout">
@@ -124,29 +128,31 @@ function renderDashboard(body, progress) {
       </div>
       <div>
         <div style="font-weight:600">训练覆盖率</div>
-        <div class="muted">已 accepted 题 / 全部注册题 · ${(coverage.ratio * 100).toFixed(1)}%</div>
+        <div class="muted">已解出题 / 全部注册题 · ${(coverage.ratio * 100).toFixed(1)}%</div>
       </div>
       <div style="flex:1;min-width:120px">
         <div class="progress" style="margin:0"><i style="width:${(coverage.ratio * 100).toFixed(1)}%"></i></div>
       </div>
       <div style="text-align:right">
         <div style="font-weight:600">${byOp.length} 位活跃</div>
-        <div class="muted">operator</div>
+        <div class="muted">执行者</div>
       </div>
       <button id="lbRefresh" class="small" aria-label="刷新训练进度">刷新</button>
+      ${localSolved ? `<div class="muted" style="flex-basis:100%;font-size:12px"
+        title="这些题在本地标记为已解出，但没有平台接受提交的记录（手动在浏览器提交、或练习赛）">其中 ${localSolved} 道没有平台提交记录，按本地解出计入。</div>` : ""}
     </div>
 
     <div class="lb-layout">
       <div class="col-main">
         <div class="panel">
           <h3>技能雷达 · <span style="color:var(--accent)">${esc(currentOp)}</span></h3>
-          <p class="muted" style="margin:0 0 12px">六维技能分布（每维 = 该方向已 accepted 题数）。</p>
+          <p class="muted" style="margin:0 0 12px">各方向已解出的题数（外圈 = 该方向全部题数）。</p>
           ${renderRadarSvg(axes, opSkill, byCat)}
           <div class="row" style="gap:12px;flex-wrap:wrap;margin-top:12px">
-            ${axes.map((ax) => {
+            ${byCat.filter((c) => c.total > 0).map((c) => {
+              const ax = c.category;
               const v = opSkill[ax] || 0;
-              const cat = byCat.find((c) => c.category === ax) || {};
-              const total = cat.total || 0;
+              const total = c.total;
               return `<div class="badge" style="--b-c:var(--muted)">
                 <span aria-hidden="true">${CAT_ICON[ax] || "•"}</span>
                 ${esc(CAT_LABEL[ax] || ax)}：<b>${v}</b>${total ? ` / ${total}` : ""}
@@ -160,7 +166,7 @@ function renderDashboard(body, progress) {
           <table aria-label="类别覆盖率">
             <thead><tr><th>方向</th><th>已解出</th><th>总题数</th><th>覆盖率</th><th>参与者</th></tr></thead>
             <tbody>
-              ${byCat.map((c) => {
+              ${byCat.filter((c) => c.total > 0).map((c) => {
                 const pct = (c.coverage * 100).toFixed(1);
                 const weak = c.total > 0 && c.coverage === 0;
                 return `<tr ${weak ? 'style="color:var(--yellow)"' : ""}>
@@ -187,7 +193,7 @@ function renderDashboard(body, progress) {
           <div id="lbAgents" class="muted">加载中…</div>
         </div>
         <div class="panel">
-          <h3>operator 训练记录</h3>
+          <h3>执行者训练记录</h3>
           <p class="muted" style="margin:0 0 8px">点击切换雷达图聚焦。</p>
           <div class="lb-op-list" role="list">
             ${byOp.map((o) => {
@@ -210,14 +216,14 @@ function renderDashboard(body, progress) {
           <div class="lb-heatmap" aria-label="近 7 天训练活跃热力图">
             ${recent.map((d) => {
               const lvl = d.count === 0 ? 0 : d.count < 2 ? 1 : d.count < 4 ? 2 : 3;
-              return `<div class="hm-cell hm-l${lvl}" title="${esc(d.day)}：${d.count} 次 accepted">
+              return `<div class="hm-cell hm-l${lvl}" title="${esc(d.day)}：${d.count} 次解出或提交">
                 <div class="hm-bar" style="height:${10 + lvl * 22}px"></div>
                 <span class="hm-label">${esc(d.day.slice(5))}</span>
                 <span class="hm-count">${d.count}</span>
               </div>`;
             }).join("")}
           </div>
-          <p class="muted" style="margin:8px 0 0">柱高代表当日 accepted 频次，训练连续性比单日峰值更重要。</p>
+          <p class="muted" style="margin:8px 0 0">柱高代表当日解出 / 提交的次数，训练连续性比单日峰值更重要。</p>
         </div>
       </div>
     </div>`;

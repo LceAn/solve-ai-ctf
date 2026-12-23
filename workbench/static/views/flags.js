@@ -3,10 +3,36 @@ import { S } from "../state.js";
 import { $, $$, esc, toast, copyText, openModal, closeModal } from "../ui.js";
 import { api, post, authHeaders, apiFetch } from "../api.js";
 import { chOf } from "./detail.js";
-import { TaskUI } from "./tasks.js";
+import { TaskUI, taskStatusLabel } from "./tasks.js";
+import { candLabel } from "../events.js";
 import { doAction, loadCompetition, setTab } from "../app.js";
 
 let hunterTimer = null;
+/* 上次猎手运行的结果。R214：此前轮询结束后先写「上次运行 …」再 renderFlags()，而重绘会把这句话冲掉，
+ * 所以扫完是成是败页面上从来看不到。 */
+let lastRun = null;
+function lastRunHtml() {
+  if (!lastRun) return "";
+  const colour = lastRun.status === "done" ? "#34d399" : lastRun.status === "running" ? "#fbbf24" : "#f87171";
+  return `上次扫描 <span class="badge" style="--b-c:${colour}">${esc(taskStatusLabel(lastRun.status))}</span>`
+    + ` · 任务 ${esc(lastRun.id)}`;
+}
+async function refreshLastRun() {
+  const id = lastRun?.id;
+  if (!id || lastRun.status !== "running") return;
+  try {
+    const tail = await api(`/api/task/tail?id=${encodeURIComponent(id)}`);
+    if (!lastRun || lastRun.id !== id) return;
+    lastRun.status = tail.task.status;
+    const el = $("#hunterState");
+    if (el) el.innerHTML = lastRunHtml();
+  } catch { /* 进页面时会再试 */ }
+}
+
+/** 候选备注：猎手写的备注以「flag-agent:」开头，页面上改叫「猎手」。 */
+function candNote(x) {
+  return String(x?.note || "").replace(/^flag-agent:\s*/i, "猎手：");
+}
 
 export function pipeStep(label, n, color) {
   return `<div class="pipe-step" ${color ? `style="--pc:${color}"` : ""}>
@@ -16,7 +42,7 @@ export function pipeStep(label, n, color) {
 export function candRow({ ch, x }, actions) {
   return `<tr><td>${esc(ch.name)}</td><td class="wrap">${esc(x.id)}</td>
     <td class="wrap mono">${esc(x.value)}</td>
-    <td class="wrap muted">${esc(x.note || "")}</td>
+    <td class="wrap muted">${esc(candNote(x))}</td>
     <td><div class="row" style="margin:0">${actions}</div></td></tr>`;
 }
 
@@ -43,18 +69,18 @@ export function renderFlags() {
         ${pipeStep("已提交", subm.length, "#a78bfa")}
         <span class="pipe-arrow">→</span>
         ${pipeStep("已接受", acc.length, "#34d399")}
-        <span class="pipe-arrow" title="rejected">⌫</span>
+        <span class="pipe-arrow" title="驳回">⌫</span>
         <span class="muted" style="font-size:11px">驳回 ${rej.length}</span>
       </div>
       <div class="row" style="margin:14px 0 0">
         <button id="hunterBtn" class="primary">🚩 启动猎手扫描</button>
         <label class="row" style="margin:0;gap:6px;flex-wrap:nowrap">
           <input type="checkbox" id="autoSub">
-          <span class="muted" style="white-space:nowrap">自动提交 · 抢一血（默认开，dry-run 通过即 --live）</span>
+          <span class="muted" style="white-space:nowrap">自动提交 · 抢一血（默认开：演练通过后立即真实提交）</span>
         </label>
         <label class="muted" style="white-space:nowrap">每轮上限 <input id="maxLive" type="number" value="3" min="1" max="10" style="width:56px"></label>
         <span class="spacer" style="flex:1"></span>
-        <span id="hunterState" class="muted"></span>
+        <span id="hunterState" class="muted">${lastRunHtml()}</span>
       </div>
       <p class="muted" style="margin:6px 0 0">猎手自主扫描全部 case 并校验；「可提交」区逐枚放行，或开启自动提交（受每轮限额 + submitter 限速/去重保护）。</p>
       <details id="hunterDetails" class="hidden" style="margin-top:8px">
@@ -70,7 +96,7 @@ export function renderFlags() {
           <span class="dot s-solved"></span>
           <div style="flex:1;min-width:0">
             <div class="mono" style="font-size:13.5px;word-break:break-all">${esc(x.value)}</div>
-            <div class="muted">${esc(ch.name)} · ${esc(x.id)} · ${esc(x.note || "人工/代理校验")}</div>
+            <div class="muted">${esc(ch.name)} · ${esc(x.id)} · ${esc(candNote(x) || "人工 / 代理校验")}</div>
           </div>
           <button class="small copy-btn" data-copy="${esc(x.value)}">复制</button>
           <button class="small danger" data-a="submit" data-ch="${esc(ch.slug)}" data-id="${esc(x.id)}">提交…</button>
@@ -96,8 +122,8 @@ export function renderFlags() {
       ${(subm.length + acc.length) ? `<table><tr><th>题目</th><th>ID</th><th>候选值</th><th>状态</th><th>备注</th></tr>
         ${[...subm, ...acc].map((r) => `<tr><td>${esc(r.ch.name)}</td><td class="wrap">${esc(r.x.id)}</td>
           <td class="wrap mono">${esc(r.x.value)}</td>
-          <td><span class="badge b-${esc(r.x.status)}">${esc(r.x.status)}</span></td>
-          <td class="wrap muted">${esc(r.x.note || "")}</td></tr>`).join("")}</table>`
+          <td><span class="badge b-${esc(r.x.status)}">${esc(candLabel(r.x.status))}</span></td>
+          <td class="wrap muted">${esc(candNote(r.x))}</td></tr>`).join("")}</table>`
         : `<p class="muted" style="margin:0">还没有提交记录。</p>`}
       </div>
     </details>
@@ -146,6 +172,7 @@ export function renderFlags() {
   $("#autoSub").onchange = saveAutosubmit;
   $("#maxLive").onchange = saveAutosubmit;
   $("#hunterBtn").onclick = startHunter;
+  refreshLastRun();
   $$("#flagsWrap [data-copy]").forEach((b) => b.onclick = () => copyText(b.dataset.copy, "flag"));
   if (hunterTimer) { clearTimeout(hunterTimer); hunterTimer = null; }
 }
@@ -169,7 +196,8 @@ export async function startHunter() {
   $("#hunterBtn").disabled = false;
   if (!r.ok) { $("#hunterState").textContent = ""; return toast(r.error || "派发失败", true); }
   const t = r.task;
-  $("#hunterState").innerHTML = `任务 ${esc(t.id)} 运行中（agent: ${esc(t.agent)}）· <a href="#" id="hunterTail">查看实时输出</a>`;
+  lastRun = { id: t.id, status: "running" };
+  $("#hunterState").innerHTML = `猎手运行中 · 任务 ${esc(t.id)} · <a href="#" id="hunterTail">查看实时输出</a>`;
   $("#hunterTail").onclick = (e) => { e.preventDefault(); TaskUI.selected = t.id; setTab("tasks"); };
   toast("Flag 猎手已派发 ✓");
   let ticks = 0;
@@ -186,7 +214,7 @@ export async function startHunter() {
       if (tail.task.status === "running" && ticks < 40) {
         hunterTimer = setTimeout(poll, 2000);
       } else {
-        $("#hunterState").innerHTML = `上次运行 ${esc(t.id)}：${esc(tail.task.status)}`;
+        lastRun = { id: t.id, status: tail.task.status };
         await loadCompetition();
         renderFlags();
         return;

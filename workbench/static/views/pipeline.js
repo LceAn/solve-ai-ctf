@@ -3,7 +3,7 @@ import { S } from "../state.js";
 import { $, esc, toast } from "../ui.js";
 import { api } from "../api.js";
 import { loadCase, setTab } from "../app.js";
-import { evLabel } from "../events.js";
+import { evLabel, caseStatusLabel } from "../events.js";
 
 /* 阶段与 case.json 的 status 对齐；顺序即解题推进方向 */
 const STAGES = [
@@ -56,9 +56,14 @@ function cardHtml(ch, status, owner, isRunning) {
     c.attempts ? `尝试 ${c.attempts}` : "",
     (c.candidates || []).length ? `候选 ${c.candidates.length}` : "",
   ].filter(Boolean).join(" · ") || "尚无过程记录";
-  const last = c.last_event
+  let last = c.last_event
     ? evLabel(c.last_event)   // R213：此前只认 8 种且名字对不上，卡片上直接出现 attempt_added
     : (c.exists ? "" : "未初始化 case");
+  // R214：题目摘要的 last_event 只带事件名、不带详情（R213 的译表在这里算出过「状态变更 保持 ？」）——
+  // 是状态变更事件时补上题目当前状态
+  if (c.last_event?.kind === "status_changed" && !c.last_event.detail?.new) {
+    last = `${last}（${caseStatusLabel(status)}）`;
+  }
   const full = `${ch.name || ch.slug}｜${ch.category || "misc"}｜${nums}｜${relTime(c.updated_at)}`
     + (last ? " · " + last : "") + (owner ? `｜负责：${owner}` : "");
   return `<button class="pl-card${stale ? " stale" : ""}" data-slug="${esc(ch.slug || "")}" title="${esc(full)}">

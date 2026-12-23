@@ -93,6 +93,7 @@ def _scan(force: bool = False) -> dict:
     challenges = 0
     cases_total = 0
     bad_status: list[str] = []
+    orphans: list[str] = []       # cases/ 下有 case.json、却没登记为题目的目录（R214）
     status_counts: Counter = Counter()
     events_total = 0
     events_latest: tuple[float, str] = (0.0, "")
@@ -116,6 +117,8 @@ def _scan(force: bool = False) -> dict:
         if not comp_dir.is_dir():
             continue
         challenges += int(comp.get("challenges") or 0)
+        orphans += [f"{comp_dir.name}/{name}" for name in _core.orphan_cases(
+            comp_dir, _core.read_json(comp_dir / "competition.json", None))]
 
         # case.json：题目数 + 状态合法性
         for cj in sorted((comp_dir / "cases").glob("*/case.json")):
@@ -185,6 +188,7 @@ def _scan(force: bool = False) -> dict:
         "challenges": challenges,
         "cases": cases_total,
         "bad_status": bad_status,
+        "orphans": orphans,
         "status_counts": status_counts,
         "events_total": events_total,
         "events_latest": events_latest,
@@ -337,23 +341,33 @@ def _m_scripts() -> dict:
 def _m_data(scan: dict) -> dict:
     comps = scan["comps"]
     bad = scan["bad_status"]
+    orphans = scan["orphans"]
     if not comps:
         return _mod("data", "比赛数据", GROUPS[0], "off", "还没有初始化任何比赛",
                     probe="扫描 比赛/*/competition.json",
                     hint="到「比赛管理」新建，或把赛题包放进 inbox/ 半接入")
+    base = [{"label": "比赛", "value": str(len(comps))},
+            {"label": "题目", "value": str(scan["challenges"])}]
+    case_row = {"label": "case", "value": str(scan["cases"])}
+    orph_row = [{"label": "未登记", "value": str(len(orphans))}] if orphans else []
+    # 有 case.json 却没登记进 competition.json：不计入任何题目，总览页可以一键登记
+    orph_note = (f"（{len(orphans)} 个 case 未登记为题目）" if orphans else "")
+    orph_hint = f"没登记为题目的 case：{'、'.join(orphans[:5])}{'…' if len(orphans) > 5 else ''}"
     if bad:
         return _mod("data", "比赛数据", GROUPS[0], "degraded",
-                    f"{len(bad)} 个 case 状态异常",
-                    [{"label": "比赛", "value": str(len(comps))},
-                     {"label": "题目", "value": str(scan["challenges"])},
-                     {"label": "异常", "value": str(len(bad))}],
+                    f"{len(bad)} 个 case 状态异常{orph_note}",
+                    base + orph_row + [{"label": "异常", "value": str(len(bad))}],
                     probe="解析 cases/*/case.json 并校验状态白名单",
-                    hint="、".join(bad[:3]))
+                    hint="、".join(bad[:3]) + (f"；{orph_hint}" if orphans else ""))
+    if orphans:
+        return _mod("data", "比赛数据", GROUPS[0], "degraded",
+                    f"{len(comps)} 场比赛 · {scan['challenges']} 题 · {scan['cases']} 个 case{orph_note}",
+                    base + [case_row] + orph_row,
+                    probe="解析 cases/*/case.json 并校验状态白名单",
+                    hint=f"{orph_hint}——到「比赛总览」可一键登记")
     return _mod("data", "比赛数据", GROUPS[0], "online",
                 f"{len(comps)} 场比赛 · {scan['challenges']} 题 · {scan['cases']} 个 case",
-                [{"label": "比赛", "value": str(len(comps))},
-                 {"label": "题目", "value": str(scan["challenges"])},
-                 {"label": "case", "value": str(scan["cases"])}],
+                base + [case_row],
                 probe="解析 cases/*/case.json 并校验状态白名单")
 
 

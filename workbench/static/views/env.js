@@ -1,7 +1,7 @@
 /* ---------------- ③c 比赛环境（R47：从旧版 opsEnv 移植为 ES module） ----------------
  * 三页签：当前比赛 / 标准环境（L0/L1 池）/ 仓库推送。
  * 后端：/api/env/status · /api/env/build · /api/env/push · /api/env/registry · /api/env/services/down */
-import { $, $$, esc, toast } from "../ui.js";
+import { $, $$, esc, fmtTime, toast } from "../ui.js";
 import { api, apiFetch } from "../api.js";
 import { S } from "../state.js";
 
@@ -94,14 +94,14 @@ function renderComp(body, s) {
     const rec = c.built || {};
     const state = rec.image
       ? `<span class="badge" style="--b-c:#34d399" title="${esc(rec.image)}">✓ 已构建</span>`
-      : c.customized ? `<span class="badge" style="--b-c:#fbbf24">未构建</span>`
-      : `<span class="badge" style="--b-c:#94a3b8">骨架</span>`;
+      : c.customized ? `<span class="badge" style="--b-c:#fbbf24" title="spec 已定制，但这题的专属镜像还没构建">未构建</span>`
+      : `<span class="badge" style="--b-c:#94a3b8" title="这题没有定制内容：开环境时直接用题型公共镜像，不需要构建">用公共镜像</span>`;
     return `<tr>
       <td class="mono">${esc(c.slug)}</td>
       <td>${esc(c.category)}</td>
       <td class="muted" style="font-size:11.5px;white-space:nowrap">${
-        (c.has_spec ? (c.customized ? "spec 定制" : "spec 骨架") : "无 spec") +
-        (c.services ? " · services" : "")}</td>
+        (c.has_spec ? (c.customized ? "已定制" : "默认配置") : "无 spec") +
+        (c.services ? " · 带服务" : "")}</td>
       <td>${state}${c.stale ? ` <span class="badge" style="--b-c:#f87171">spec 已改</span>` : ""}</td>
       <td class="wrap mono muted" style="font-size:11px">${esc(rec.image || c.base || "")}</td>
       <td style="white-space:nowrap">
@@ -270,7 +270,7 @@ async function renderRegistry(body) {
       ? `<b style="font-size:12px">最近推送</b><table style="width:100%;margin-top:4px">
          <tr><th>时间</th><th>远端镜像</th><th>结果</th></tr>
          ${es.slice(0, 10).map((e) => (e.results || []).map((r) =>
-           `<tr><td class="muted" style="font-size:11px">${esc(String(e.time || "").replace("T", " ").slice(5, 16))}</td>
+           `<tr><td class="muted" style="font-size:11px">${esc(fmtTime(e.time).slice(5, 16))}</td>
             <td class="mono" style="font-size:11px">${esc(r.remote || "")}</td>
             <td>${r.ok ? '<span class="badge" style="--b-c:#45c48f">✓</span>'
                        : '<span class="badge" style="--b-c:#e57373">✗</span>'}</td></tr>`).join("")).join("")}

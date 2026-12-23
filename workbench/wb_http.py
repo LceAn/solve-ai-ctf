@@ -84,6 +84,63 @@ class Handler(RoutesMixin, BaseHTTPRequestHandler):
             self._slide_cookie = None
             self.send_header("Set-Cookie", slide)
 
+    def _drain_body(self) -> None:
+        """发响应之前把还没读的请求体读完丢掉（R214）。
+
+        带着没读的请求体关闭连接时，TCP 发的是 RST 而不是 FIN，客户端接收队列里的响应会被一并
+        丢掉——客户端偶发「连接被重置」而不是那条 JSON 报错（实测 POST /gw/<坏令牌>/… 约 1/600）；
+        keep-alive 连接上残留的请求体还会被当成下一个请求行，回一个 400 后断开。凡是早于读请求体
+        就回应的路径都受益：跨来源 403、未知路由 404、网关坏令牌 401……
+
+        只陪读一小会儿：请求体通常和请求头一起到达，分开到达也就是一瞬间的事；声明了长度却不发完的
+        客户端不等——读超时之后这条连接的文件对象不能再读，所以标记关闭，回应完就断。
+        """
+        # 请求行过长时标准库把 command 清空、请求头还没解析就得回 414：这两个属性不一定存在
+        if getattr(self, "command", None) not in ("POST", "PUT", "PATCH") \
+                or getattr(self, "_raw_cache", None) is not None:
+            return
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return
+        try:
+            left = int(headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            return
+        if left <= 0 or left > _core.MAX_BODY_BYTES:
+            return   # 分块传输（没有 Content-Length）或超长的 body 不陪读
+        previous = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(1.0)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:
+            self.close_connection = True
+        finally:
+            self.connection.settimeout(previous)
+
+    def send_response(self, code, message=None):
+        # 所有应答路径的唯一汇合点：_send、_send_session、_send_attachment、静态文件、全局 401、
+        # SSE、网关转发、标准库的 send_error 都从这里过。陪读请求体必须放在这里——第一遍只加在
+        # _send 里，漏掉了本机免密登录（_send_session）：带着没读的请求体关连接，实测约 1/20 的
+        # 请求被重置，回归脚本因此大约每三轮崩一轮。
+        self._drain_body()
+        super().send_response(code, message)
+
+    def end_headers(self):
+        # 回完这条就关连接的，要在应答里说清楚（R214）。请求体没发完的那条连接，服务端回完
+        # 401 就关，应答里却只字不提——客户端以为还能复用，下一条请求发出去换来的是重置
+        # 而不是应答（实测 150 次里 64 次）。流式端点（SSE / 网关转发）和标准库的 send_error
+        # 自己会报，这里只给没报的补上；1xx 中间应答不带。
+        buffer = getattr(self, "_headers_buffer", None)
+        if (buffer and self.close_connection
+                and not buffer[0].startswith(b"HTTP/1.1 1")
+                and not any(line[:11].lower() == b"connection:" for line in buffer)):
+            self.send_header("Connection", "close")
+        super().end_headers()
+
     def _send(self, status: int, body: bytes, ctype: str = "application/json; charset=utf-8"):
         try:
             self.send_response(status)

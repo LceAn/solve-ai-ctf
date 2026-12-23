@@ -209,11 +209,11 @@ export async function renderBoard2() {
                     })();
                     const warn = expMin < 10;
                     return `<span class="badge" style="--b-c:${warn ? "#d9a93f" : "#5d6c86"}"
-                      title="认领于 ${esc(cl.claimed_at || "")} · ${warn ? "即将过期" : expMin + " 分钟后过期"}">${esc(cl.slug)}${warn ? " ⏳" : ""}</span>`;
+                      title="认领于 ${esc(fmtTime(cl.claimed_at) || "—")} · ${warn ? "即将过期" : expMin + " 分钟后过期"}">${esc(cl.slug)}${warn ? " ⏳" : ""}</span>`;
                   }).join(" ")
                 : `<span class="badge" style="--b-c:#5d6c86">无认领</span>`)
             : `<span class="badge" style="--b-c:#e57373">已吊销</span>`}</td>
-          <td class="muted" style="font-size:11px">${esc(String(lastSeen).replace("T", " "))}
+          <td class="muted" style="font-size:11px">${esc(fmtTime(lastSeen))}
             ${alive && typeof a.last_seen_minutes === "number" && a.last_seen_minutes >= 0
               ? `<div style="font-size:10px;${a.last_seen_minutes > 30 ? "color:var(--red)" : ""}">${relTime(a.last_seen_minutes)}</div>` : ""}</td>
           <td style="white-space:nowrap">
@@ -231,7 +231,7 @@ export async function renderBoard2() {
       // R167：名册加「状态」列；交接记录入表；接入说明折叠
       const handoffs = gw.handoffs || [];
       const handoffRows = handoffs.slice().reverse().slice(0, 6).map((h) => `<tr>
-        <td class="mono" style="font-size:11px;white-space:nowrap">${esc(String(h.time || "").replace("T", " "))}</td>
+        <td class="mono" style="font-size:11px;white-space:nowrap">${esc(fmtTime(h.time))}</td>
         <td class="mono">${esc(h.slug || "")}</td>
         <td>${esc(h.agent_name || "")}</td>
         <td class="muted" style="font-size:11.5px">${esc((h.summary || "").slice(0, 90))}</td></tr>`).join("");

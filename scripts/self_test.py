@@ -18,8 +18,12 @@ HERE = Path(__file__).resolve().parent
 
 
 def run(*args: str, expected: int = 0) -> subprocess.CompletedProcess[str]:
+    # The child scripts always speak UTF-8 and are decoded as UTF-8. Decoding with the
+    # system locale (GBK on Chinese Windows) kills the reader thread as soon as a child
+    # prints UTF-8, which is what happens when PYTHONIOENCODING=utf-8 is inherited.
     result = subprocess.run(
-        [sys.executable, *args], capture_output=True, text=True, timeout=30, check=False
+        [sys.executable, *args], capture_output=True, text=True, timeout=30, check=False,
+        encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"}
     )
     if result.returncode != expected:
         raise AssertionError(

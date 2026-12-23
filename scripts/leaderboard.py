@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone, timedelta
@@ -197,6 +198,63 @@ def _first_blood_map(conn, competition: str, mode: str) -> dict[str, str]:
     return fb
 
 
+LOCAL_SOLVED_STATUSES = ("solved", "submitted", "closed")   # 与总览页「解题进度」同一口径
+BASE_AXES = ["crypto", "pwn", "web", "reverse", "misc", "forensics"]
+_AGENT_PREFIX_RE = re.compile(r"^\[([^\]\s]{1,16})\]\s*")
+
+
+def _agent_tag(rec: Any, text_field: str) -> str:
+    """记录上的执行者：agent 字段，或文本开头的「[标签]」。"""
+    if not isinstance(rec, dict):
+        return ""
+    tag = str(rec.get("agent") or "").strip()
+    if tag:
+        return tag
+    m = _AGENT_PREFIX_RE.match(str(rec.get(text_field) or ""))
+    return m.group(1) if m else ""
+
+
+def _iso_epoch(value: Any) -> float:
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _local_solved_rows(comp_dir: Path | None, challenges: list[dict]) -> list[dict]:
+    """本地已解出的题，每题一条解出记录（R214）。
+
+    此前训练进度只认「平台接受的真实提交」：平台要在浏览器里手动交、或只是练习赛的时候，
+    解了 5/7 题打开排行榜也是一片空白。现在 case 状态为 solved / submitted / closed 的题
+    同样计入。执行者取最后一次成功尝试上的 agent（或「[标签]」前缀），其次是任意尝试 /
+    证据上的，都没有就记作「(本地)」；时间取那次成功尝试，退而取 case 的 updated_at。
+    """
+    out: list[dict] = []
+    if not comp_dir:
+        return out
+    for ch in challenges:
+        slug = str(ch.get("slug") or "")
+        try:
+            case = json.loads(
+                (comp_dir / str(ch.get("case_dir") or f"cases/{slug}") / "case.json")
+                .read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            continue
+        if not isinstance(case, dict) or case.get("status") not in LOCAL_SOLVED_STATUSES:
+            continue
+        atts = [x for x in case.get("attempts") or [] if isinstance(x, dict)]
+        evs = [x for x in case.get("evidence") or [] if isinstance(x, dict)]
+        wins = [x for x in atts if x.get("outcome") == "success"]
+        tags = [t for t in (_agent_tag(x, "action") for x in reversed(wins)) if t]
+        tags += [t for t in (_agent_tag(x, "action") for x in reversed(atts)) if t]
+        tags += [t for t in (_agent_tag(x, "claim") for x in reversed(evs)) if t]
+        when = _iso_epoch(wins[-1].get("time")) if wins else 0.0
+        if not when:
+            when = _iso_epoch(case.get("updated_at"))
+        out.append({"operator": tags[0] if tags else "(本地)", "slug": slug, "epoch": when})
+    return out
+
+
 def _compute_progress(conn, competition: str, comp_dir: Path | None) -> dict:
     """训练进度聚合：按 operator / 类别 / 覆盖率 / 近 7 天活跃。
 
@@ -206,37 +264,47 @@ def _compute_progress(conn, competition: str, comp_dir: Path | None) -> dict:
         "by_category":   [{category, total, solved, coverage, operators}],
         "coverage":       {solved_challenges, total_challenges, ratio},
         "recent_activity": [{day, count}],  # 近 7 天
-        "skill_axes":     ["crypto","pwn","web","reverse","misc","forensics"],
-        "operator_skill": {operator: {axis: count, ...}}
+        "skill_axes":     ["crypto","pwn","web","reverse","misc","forensics", …这场比赛里的其它方向],
+        "operator_skill": {operator: {axis: count, ...}},
+        "sources":        {platform: 平台接受的提交数, local: 本地解出、平台没有记录的题数}
       }
-    六维技能雷达固定为 crypto/pwn/web/reverse/misc/forensics。
+    雷达的轴 = 固定六个方向 + 这场比赛里出现的其它方向（如 ai）。
+    conn 为 None 表示还没有提交数据库：只统计本地解出的题。
     """
-    SIX_AXES = ["crypto", "pwn", "web", "reverse", "misc", "forensics"]
     challenges = []
     if comp_dir and (comp_dir / "competition.json").exists():
         data = json.loads((comp_dir / "competition.json").read_text(encoding="utf-8"))
         challenges = data.get("challenges", [])
+    axes = BASE_AXES + sorted(
+        {str(c.get("category") or "misc") for c in challenges} - set(BASE_AXES))
     slug_to_cat = {c.get("slug"): c.get("category", "misc") for c in challenges}
+    platform_points = {c.get("slug"): float(c.get("points") or 0) for c in challenges}
     cat_totals: dict[str, int] = {}
     for c in challenges:
         cat = c.get("category", "misc")
         cat_totals[cat] = cat_totals.get(cat, 0) + 1
 
-    acc_rows = conn.execute(
+    acc_rows = [dict(r) for r in conn.execute(
         "SELECT operator, team_id, challenge_slug, epoch "
         "FROM submissions WHERE competition=? AND outcome='accepted' AND dry_run=0 "
-        "ORDER BY epoch ASC", (competition,)).fetchall()
+        "ORDER BY epoch ASC", (competition,)).fetchall()] if conn is not None else []
+    # 平台已经接受过的题以提交记录为准；其余本地解出的题补进来
+    accepted_slugs = {r["challenge_slug"] for r in acc_rows}
+    local_rows = [r for r in _local_solved_rows(comp_dir, challenges)
+                  if r["slug"] not in accepted_slugs]
+    rows = [{"operator": r["operator"] or r["team_id"] or "(anon)", "slug": r["challenge_slug"],
+             "epoch": r["epoch"]} for r in acc_rows] + local_rows
 
     by_operator: dict[str, dict] = {}
-    cat_solvers: dict[str, set] = {cat: set() for cat in SIX_AXES}
-    solved_slugs_by_cat: dict[str, set] = {cat: set() for cat in SIX_AXES}
+    cat_solvers: dict[str, set] = {cat: set() for cat in axes}
+    solved_slugs_by_cat: dict[str, set] = {cat: set() for cat in axes}
     recent_days: dict[str, int] = {}
-    for r in acc_rows:
-        op = r["operator"] or r["team_id"] or "(anon)"
-        slug = r["challenge_slug"]
+    for r in rows:
+        op = r["operator"]
+        slug = r["slug"]
         cat = slug_to_cat.get(slug, "misc")
-        if cat not in SIX_AXES:
-            continue  # 仅统计六轴类别
+        if cat not in cat_solvers:
+            continue  # 未登记的题目没有类别可归
         d = by_operator.setdefault(op, {
             "id": op, "solves": 0, "categories": {}, "first_clears": 0,
             "points": 0.0, "accepted_epochs": [],
@@ -253,28 +321,42 @@ def _compute_progress(conn, competition: str, comp_dir: Path | None) -> dict:
         if day:
             recent_days[day] = recent_days.get(day, 0) + 1
 
-    # first_clears：每题首血者按 operator 聚合
-    fb_map = _first_blood_map(conn, competition, "individual")
+    # first_clears：每题首血者按 operator 聚合；本地解出的题按最早的那次记录
+    fb_map = dict(_first_blood_map(conn, competition, "individual")) if conn is not None else {}
+    for r in sorted(local_rows, key=lambda x: x["epoch"]):
+        fb_map.setdefault(r["slug"], r["operator"])
     for op, d in by_operator.items():
         d["first_clears"] = sum(1 for v in fb_map.values() if v == op)
 
-    # points：每 operator accepted 题的 scoring_log 基础分值累加
+    # points：有评分记录的题累加 scoring_log 的分值；没有的（本地解出）按难度基础分值，
+    # 比赛没配难度分值时就按平台分值
     scores_by_slug: dict[str, float] = {}
-    for r in conn.execute(
-        "SELECT challenge_slug, points FROM scoring_log WHERE competition=?",
-        (competition,)).fetchall():
-        scores_by_slug[r["challenge_slug"]] = r["points"]
-    for r in acc_rows:
-        op = r["operator"] or r["team_id"] or "(anon)"
-        if op in by_operator:
-            by_operator[op]["points"] = round(
-                by_operator[op]["points"] + scores_by_slug.get(r["challenge_slug"], 0), 2)
+    if conn is not None:
+        for r in conn.execute(
+                "SELECT challenge_slug, points FROM scoring_log WHERE competition=?",
+                (competition,)).fetchall():
+            scores_by_slug[r["challenge_slug"]] = r["points"]
+    scoring = _load_scoring_config(comp_dir)
+    fallback_points: dict[str, float] = {}
 
-    operator_skill = {op: {ax: d["categories"].get(ax, 0) for ax in SIX_AXES}
+    def points_of(slug: str) -> float:
+        if slug in scores_by_slug:
+            return float(scores_by_slug[slug])
+        if slug not in fallback_points:
+            fallback_points[slug] = (_base_points(scoring, _challenge_grade(comp_dir, slug))
+                                     if scoring else platform_points.get(slug, 0.0))
+        return fallback_points[slug]
+
+    for r in rows:
+        if r["operator"] in by_operator:
+            by_operator[r["operator"]]["points"] = round(
+                by_operator[r["operator"]]["points"] + points_of(r["slug"]), 2)
+
+    operator_skill = {op: {ax: d["categories"].get(ax, 0) for ax in axes}
                       for op, d in by_operator.items()}
 
     by_category = []
-    for cat in SIX_AXES:
+    for cat in axes:
         total = cat_totals.get(cat, 0)
         solved_count = len(solved_slugs_by_cat.get(cat, set()))
         by_category.append({
@@ -284,7 +366,7 @@ def _compute_progress(conn, competition: str, comp_dir: Path | None) -> dict:
         })
 
     total_challenges = len(challenges)
-    solved_challenges = len({r["challenge_slug"] for r in acc_rows})
+    solved_challenges = len({r["slug"] for r in rows})
     coverage = {
         "solved_challenges": solved_challenges,
         "total_challenges": total_challenges,
@@ -303,8 +385,9 @@ def _compute_progress(conn, competition: str, comp_dir: Path | None) -> dict:
         "by_category": by_category,
         "coverage": coverage,
         "recent_activity": recent_activity,
-        "skill_axes": SIX_AXES,
+        "skill_axes": axes,
         "operator_skill": operator_skill,
+        "sources": {"platform": len(acc_rows), "local": len(local_rows)},
     }
 
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import errno
 import os
 import re
 import shutil
@@ -56,7 +57,12 @@ def check(name: str, cond: bool, detail: str = ""):
 
 
 def _urlopen_retry(url, timeout, data=None, headers=None, tries=4):
-    """R77：WinError 10048（TIME_WAIT 端口耗尽）退避重试——测试高频短连接的顽疾。"""
+    """R77：WinError 10048（TIME_WAIT 端口耗尽）退避重试——测试高频短连接的顽疾。
+
+    R214：POST 只在「请求还没发出去」的连接失败上重试。此前对任何 OSError 都重试——连接被重置 /
+    读超时可能发生在服务端已经处理完之后，重试会把写操作执行两遍（一次 competition.sync 被执行了
+    两遍，第二遍的返回值让断言偶发失败）。GET 没有副作用，照旧都重试。
+    """
     import time as _t
     last = None
     for i in range(tries):
@@ -66,12 +72,22 @@ def _urlopen_retry(url, timeout, data=None, headers=None, tries=4):
         except urllib.error.HTTPError:
             raise  # HTTP 错误码是业务结果，不重试
         except OSError as exc:
-            # R114 修正：POST 也重试——10048 是连接层失败（请求未到达服务端），
-            # 不会产生副作用；副作用只在服务端处理后发生。仅 10048 端口耗尽场景。
-
+            if data is not None and not _request_never_sent(exc):
+                raise
             last = exc
             _t.sleep(0.5 * (i + 1))
     raise last
+
+
+# 10048 / EADDRINUSE：本机端口耗尽；10061 / ECONNREFUSED、EADDRNOTAVAIL：连接根本没建立
+_CONNECT_ERRNOS = frozenset((10048, 10061, errno.EADDRINUSE, errno.EADDRNOTAVAIL, errno.ECONNREFUSED))
+
+
+def _request_never_sent(exc: BaseException) -> bool:
+    """失败是否发生在请求发出之前（只有这种失败，重试才不会产生副作用）。"""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    code = getattr(reason, "winerror", None) or getattr(reason, "errno", None)
+    return code in _CONNECT_ERRNOS
 
 
 def http_get(port: int, path: str, timeout: int = 15,
@@ -85,6 +101,8 @@ def http_get(port: int, path: str, timeout: int = 15,
             return r.status, body
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
+    except OSError as exc:
+        return _network_failure("GET", path, exc)
 
 
 def http_post_json(port: int, path: str, payload: dict, timeout: int = 60,
@@ -96,6 +114,43 @@ def http_post_json(port: int, path: str, payload: dict, timeout: int = 60,
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
+    except OSError as exc:
+        return _network_failure("POST", path, exc)
+
+
+# 请求发出去之后才失败的连接（重置 / 读超时）。写请求不盲目重试——见 _request_never_sent；
+# 也不带着堆栈中断整轮：对应的断言失败即可，其余断言照常跑完，收尾时统一列出。
+NETWORK_FAILURES: list[str] = []
+
+
+def _network_failure(method: str, path: str, exc: BaseException) -> tuple[int, dict]:
+    NETWORK_FAILURES.append(f"{method} {path}: {exc!r}")
+    return 0, {"error": f"连接层失败（未重试）: {exc!r}", "code": "E_NETWORK"}
+
+
+def run_text(*popenargs, **kwargs) -> subprocess.CompletedProcess:
+    """跑子进程并按 UTF-8 解码输出（main() 开头已把子进程的输出编码固定为 UTF-8）。
+
+    `text=True` 不指定编码时按系统 locale 解码，中文 Windows 是 GBK：子进程输出 UTF-8 时
+    读取线程抛 UnicodeDecodeError 死掉，stdout 成了 None，整轮回归带着 TypeError 中断——
+    只要带着 PYTHONIOENCODING=utf-8 启动回归脚本就会这样。
+    """
+    kwargs.setdefault("capture_output", True)
+    return subprocess.run(*popenargs, encoding="utf-8", errors="replace", **kwargs)
+
+
+def case_fingerprint(port: int, case_dir: str, dir_name: str = "wbtest") -> tuple:
+    """一份 case 的指纹：状态与各类记录的条数。
+
+    用来断言「被拒绝的写请求确实什么都没改」。回归此前只断言状态码，而 agent 密钥的写权限
+    闸门回完 403 之后照做不误——observer 的状态变更、solver 的真实提交 / 删题 / 启动任务、
+    带密钥的 sync 每轮都真的执行了，测试一直是绿的。
+    """
+    st, c = http_get(port, f"/api/case?dir={urllib.parse.quote(dir_name)}&case_dir={case_dir}")
+    if st != 200 or not isinstance(c, dict):
+        return (st, str(c)[:80])
+    return (c.get("status"),) + tuple(
+        len(c.get(k) or []) for k in ("hypotheses", "attempts", "evidence", "candidates"))
 
 
 def http_headers(port: int, path: str) -> dict:
@@ -116,6 +171,9 @@ def strip_js_comments(src: str) -> str:
 
 
 def main() -> int:
+    # 子进程（competition.py / kb_search.py …）的输出统一 UTF-8，与工作台启动时做的一致
+    # （wb_core.child_output_utf8）；这里是测试进程，不论怎么启动都固定下来，解码才对得上。
+    os.environ["PYTHONIOENCODING"] = "utf-8"
     tmp = Path(tempfile.mkdtemp(prefix="wb_test_"))
     (tmp / "比赛").mkdir()
     (tmp / "比赛" / "aaa-empty").mkdir()
@@ -355,8 +413,7 @@ def main() -> int:
         mjs = sorted(str(p.relative_to(HERE)) for p in HERE.glob("test_*.mjs"))
         if shutil.which("node") and mjs:
             try:
-                r = subprocess.run(["node", "--test", *mjs], cwd=HERE,
-                                   capture_output=True, text=True, timeout=120)
+                r = run_text(["node", "--test", *mjs], cwd=HERE, timeout=120)
                 out = (r.stdout or "") + (r.stderr or "")
                 msum = re.search(r"pass (\d+)", out)
                 check(f"node --test frontend suites (R209, {len(mjs)} files, pass {msum.group(1) if msum else '?'})",
@@ -411,7 +468,7 @@ def main() -> int:
              "--category", "crypto", "--challenge-id", "241",
              "--description", "平台 ID slug 回归测试"],
         ):
-            r = subprocess.run([sys.executable, *map(str, argv)], capture_output=True, text=True)
+            r = run_text([sys.executable, *map(str, argv)])
             check(f"script {argv[1]}", r.returncode == 0, r.stderr[-300:])
         cfg = json.loads((comp / "competition.json").read_text(encoding="utf-8"))
         check("platform ID slug defaults to c<ID>",
@@ -424,10 +481,9 @@ def main() -> int:
         case_art = comp / "cases" / "testc" / "artifacts"
         case_art.mkdir(parents=True, exist_ok=True)
         (case_art / "challenge.txt").write_text("case artifact", encoding="utf-8")
-        r = subprocess.run(
+        r = run_text(
             [sys.executable, str(SCRIPTS / "case_manager.py"), "scan-flags",
-             str(comp / "cases" / "testc"), str(art), "--store"],
-            capture_output=True, text=True)
+             str(comp / "cases" / "testc"), str(art), "--store"])
         check("scan-flags --store", r.returncode == 0, r.stderr[-300:])
 
         print("== 启动服务 ==")
@@ -1308,12 +1364,16 @@ def main() -> int:
         st, r = http_post_json(port, "/api/agent-gw/register",
                                {"name": "observer-ai", "role": "observer"})
         obs_key = r.get("agent_key", "")
+        fp_obs = case_fingerprint(port, "cases/testc")
         st, r = http_post_json(port, "/api/action", {
             "action": "case.status", "params": {"dir": "wbtest", "case_dir": "cases/testc",
                                                 "status": "in_progress"}},
                                headers={"X-Agent-Key": obs_key})
         check("gw observer readonly 403 (R112)", st == 403 and r.get("code") == "E_READONLY_ROLE",
               str(r)[:150])
+        check("R214 the observer's refused status change is not applied (403 was answered, then it went through)",
+              case_fingerprint(port, "cases/testc") == fp_obs,
+              f"{fp_obs} -> {case_fingerprint(port, 'cases/testc')}")
         st, r = http_post_json(port, "/api/agent-gw/register",
                                {"name": "solver-b", "role": "solver"})
         sv_key = r.get("agent_key", "")
@@ -2087,6 +2147,7 @@ def main() -> int:
         check("R209 register observer", st == 200 and ok_key.startswith("agw_"), str(r)[:80])
         attempt = {"action": "case.attempt", "params": {"dir": "wbtest", "case_dir": "cases/collabc",
                    "hypothesis": "quick", "action": "x", "result": "y", "outcome": "failure"}}
+        fp_obs = case_fingerprint(port, "cases/collabc")
         # Bearer 形式的 agent key 也必须校验认领（此前只认 X-Agent-Key 头，换成 Bearer 即可绕过）
         st, r = http_post_json(port, "/api/action", attempt, headers={"Authorization": "Bearer " + sk})
         check("R209 Bearer agw_ cannot bypass claim check",
@@ -2096,11 +2157,25 @@ def main() -> int:
             st, r = http_post_json(port, "/api/action", attempt, headers=hdr)
             check(f"R209 observer write denied via {hdr_name}",
                   st == 403 and r.get("code") == "E_READONLY_ROLE", f"{st} {str(r)[:80]}")
+        check("R214 the observer's refused writes leave no attempt behind",
+              case_fingerprint(port, "cases/collabc") == fp_obs,
+              f"{fp_obs} -> {case_fingerprint(port, 'cases/collabc')}")
         st, r = http_post_json(port, "/api/agent-gw/claim", {"slug": "collabc"}, headers={"X-Agent-Key": ok_key})
         check("R209 observer claim denied", st == 403 and r.get("code") == "E_READONLY_ROLE",
               f"{st} {str(r)[:80]}")
+        claims_r214 = http_get(port, "/api/agent-gw/directory")[1].get("claims") or []
+        check("R214 the observer's refused claim is not recorded",
+              not any(c.get("slug") == "collabc" and "observer" in str(c.get("agent_name") or "")
+                      for c in claims_r214), str(claims_r214)[:200])
         st, r = http_post_json(port, "/api/agent-gw/heartbeat", {"status": "working"}, headers={"X-Agent-Key": ok_key})
         check("R209 observer heartbeat allowed", st == 200 and r.get("ok") is True, f"{st} {str(r)[:80]}")
+        # solver 的三次拒绝：除了状态码，还要确认真实提交 / 删题 / 启动任务都没有发生
+        subs_path = comp / "submissions.jsonl"
+
+        def subs_count() -> int:
+            return len(subs_path.read_text(encoding="utf-8").splitlines()) if subs_path.exists() else 0
+        fp_solver, n_subs = case_fingerprint(port, "cases/collabc"), subs_count()
+        slugs_before = [c.get("slug") for c in (http_get(port, "/api/competition?dir=wbtest")[1].get("challenges") or [])]
         st, r = http_post_json(port, "/api/action", {"action": "submit.live", "params": {
             "dir": "wbtest", "case_dir": "cases/collabc", "candidate_id": "C0001"}},
             headers={"X-Agent-Key": sk})
@@ -2110,10 +2185,19 @@ def main() -> int:
             "dir": "wbtest", "slug": "collabc"}}, headers={"X-Agent-Key": sk})
         check("R209 solver cannot remove challenges", st == 403 and r.get("code") == "E_ADMIN_ONLY",
               f"{st} {str(r)[:80]}")
+        n_tasks = len(http_get(port, "/api/tasks")[1].get("tasks") or [])
         st, r = http_post_json(port, "/api/task/start", {"dir": "wbtest", "slug": "collabc"},
                                headers={"X-Agent-Key": sk})
         check("R209 solver cannot start tasks", st == 403 and r.get("code") == "E_ADMIN_ONLY",
               f"{st} {str(r)[:80]}")
+        slugs_after = [c.get("slug") for c in (http_get(port, "/api/competition?dir=wbtest")[1].get("challenges") or [])]
+        n_tasks_after = len(http_get(port, "/api/tasks")[1].get("tasks") or [])
+        check("R214 the solver's refused live submit / challenge removal / task start leave no trace",
+              case_fingerprint(port, "cases/collabc") == fp_solver and subs_count() == n_subs
+              and slugs_after == slugs_before and n_tasks_after == n_tasks,
+              f"case {fp_solver} -> {case_fingerprint(port, 'cases/collabc')}; "
+              f"submissions {n_subs} -> {subs_count()}; challenges {slugs_before} -> {slugs_after}; "
+              f"tasks {n_tasks} -> {n_tasks_after}")
         st, body = http_get(port, "/api/agent-gw/invite?dir=wbtest", headers={"X-Agent-Key": sk})
         check("R209 agent key cannot read invite (contains join token)",
               st in (401, 403) and not (isinstance(body, (bytes, str)) and b"X-Join-Token" in body),
@@ -2662,10 +2746,9 @@ def main() -> int:
         (kb_tmp / "test_kb.md").write_text("# SQL注入 test\n这是 external_kb 测试内容", encoding="utf-8")
         (kb_tmp / "test_kb.idx.md").write_text("# SQL注入 idx\n这是 idx 索引文件应被跳过", encoding="utf-8")
         env = {**os.environ, "KB_EXTERNAL_DIR": str(kb_tmp)}
-        r = subprocess.run(
+        r = run_text(
             [sys.executable, str(SCRIPTS / "kb_search.py"), "resources", "SQL注入",
-             "--kind", "external_kb", "--top", "20"],
-            capture_output=True, text=True, env=env)
+             "--kind", "external_kb", "--top", "20"], env=env)
         check("external_kb CLI 可检索 + idx 跳过",
               r.returncode == 0 and "test_kb.md" in r.stdout and "test_kb.idx.md" not in r.stdout,
               r.stderr[-300:] if r.stderr else "")
@@ -3097,6 +3180,310 @@ def main() -> int:
         detail_src = (HERE / "static" / "views" / "detail.js").read_text(encoding="utf-8")
         check("R213 challenge picker shows a placeholder instead of the first challenge",
               "选择一道题进入工作区" in detail_src and "picker-hint" not in detail_src)
+
+        # F.19 R214：cases/ 下有 case.json、却没登记进 competition.json 的目录——
+        # 此前不进任何统计也不显示（真实数据里躺着一个把占位词 challenge 当 slug 建出来的空 case）
+        print("== R214：游离 case（没登记为题目的 case）==")
+        stray_q = urllib.parse.quote("游离赛")
+        st, r = http_post_json(port, "/api/action", {"action": "competition.init", "params": {
+            "name": "游离赛"}}, headers=auth)
+        check("R214 fixture: competition created", r.get("ok") is True, str(r)[:160])
+        st, r = http_post_json(port, "/api/action", {"action": "challenge.register", "params": {
+            "dir": "游离赛", "name": "真题目", "category": "misc", "slug": "real"}}, headers=auth)
+        check("R214 fixture: one challenge registered", r.get("ok") is True, str(r)[:160])
+        stray = tmp / "比赛" / "游离赛"
+        stub = {"challenge": {"name": "Case challenge", "category": "misc"}, "status": "new",
+                "hypotheses": [], "attempts": [], "evidence": [], "candidates": [], "events": []}
+
+        def data_module() -> dict:
+            _, hv = http_get(port, "/api/health/detail?fresh=1")
+            return next((m for m in hv.get("modules") or [] if m.get("key") == "data"), {})
+
+        def unregistered(mod: dict) -> int:
+            # 前面的测试已经在夹具里留下若干状态异常 / 未登记的 case，所以只比差值
+            return int(next((m.get("value") for m in mod.get("metrics") or []
+                             if m.get("label") == "未登记"), "0"))
+
+        (stray / "cases" / "challenge").mkdir(parents=True)
+        (stray / "cases" / "challenge" / "case.json").write_text(json.dumps(stub), encoding="utf-8")
+        (stray / "cases" / "only_scratch" / "scratch").mkdir(parents=True)   # 没有 case.json：不算 case
+        st, view = http_get(port, f"/api/competition?dir={stray_q}")
+        check("R214 competition view lists case dirs that are not registered as challenges",
+              view.get("orphan_cases") == ["challenge"] and len(view.get("challenges") or []) == 1,
+              str(view.get("orphan_cases")))
+        import wb_health as _health_r214
+        scan_r214 = _health_r214._scan(force=True)
+        data_mod = data_module()
+        check("R214 system overview counts unregistered cases instead of silently miscounting",
+              "游离赛/challenge" in scan_r214["orphans"] and "未登记" in
+              [m.get("label") for m in data_mod.get("metrics") or []]
+              and data_mod.get("state") == "degraded" and "个 case 未登记为题目" in str(data_mod.get("detail")),
+              str(data_mod)[:260])
+        before_r214 = unregistered(data_mod)
+        board_src_r214 = (HERE / "static" / "views" / "board.js").read_text(encoding="utf-8")
+        check("R214 overview page offers a one-click register action for them",
+              'post("competition.sync"' in board_src_r214 and "orphanNoticeHtml(" in board_src_r214
+              and "competition.sync" in json.dumps(wb.API_HELP, ensure_ascii=False))
+        check("R214 agent keys cannot restructure the competition via sync",
+              "competition.sync" in wb.RoutesMixin._AGENT_ACTION_DENY)
+        st, r = http_post_json(port, "/api/agent-gw/register", {"name": "sync-probe", "role": "solver"})
+        st, r = http_post_json(port, "/api/action", {"action": "competition.sync", "params": {
+            "dir": "游离赛"}}, headers={"X-Agent-Key": r.get("agent_key", "")})
+        check("R214 sync with a solver key is refused", st == 403, f"{st} {str(r)[:140]}")
+        # 闸门此前回完 403 还会把动作执行一遍（_error 没有返回值，「denied is not None」永远不成立）：
+        # 这条被拒的 sync 每轮都在后台把游离 case 登记掉，下一条断言只是靠并发时序碰巧通过
+        time.sleep(0.5)
+        st, view = http_get(port, f"/api/competition?dir={stray_q}")
+        stray_events = stray / "events.jsonl"
+        synced_yet = stray_events.exists() and "cases_synced" in stray_events.read_text(encoding="utf-8")
+        check("R214 the refused sync really did nothing (the stray case is still unregistered)",
+              view.get("orphan_cases") == ["challenge"] and not synced_yet,
+              str(view.get("orphan_cases")))
+        st, r = http_post_json(port, "/api/action", {"action": "competition.sync", "params": {
+            "dir": "aaa-empty"}}, headers=auth)
+        check("R214 sync refuses an uninitialised dir", st == 400, f"{st} {str(r)[:140]}")
+        st, r = http_post_json(port, "/api/action", {"action": "competition.sync", "params": {
+            "dir": "游离赛"}}, headers=auth)
+        synced = [json.loads(ln) for ln in
+                  (stray / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        check("R214 sync registers the stray case as a challenge and logs it",
+              r.get("ok") is True and r.get("registered") == 1
+              and "registered orphan case: challenge" in str(r.get("stdout")),
+              str(r)[:200])
+        check("R214 sync appends a cases_synced event naming the stray case",
+              any(e.get("kind") == "cases_synced" and e.get("detail", {}).get("orphans") == ["challenge"]
+                  for e in synced), str(synced[-1] if synced else None))
+        st, view = http_get(port, f"/api/competition?dir={stray_q}")
+        check("R214 after sync the case is a normal challenge",
+              view.get("orphan_cases") == [] and [c.get("slug") for c in view.get("challenges") or []] == ["real", "challenge"],
+              str(view.get("orphan_cases")))
+        st, h = http_get(port, "/api/health/detail?fresh=1")
+        after_mod = next((m for m in h.get("modules") or [] if m.get("key") == "data"), {})
+        check("R214 system overview drops the case from the unregistered count after sync",
+              unregistered(after_mod) == before_r214 - 1, str(after_mod)[:200])
+        st, r = http_post_json(port, "/api/action", {"action": "competition.sync", "params": {
+            "dir": "游离赛"}}, headers=auth)
+        check("R214 sync with nothing to do is a no-op", r.get("ok") is True and r.get("registered") == 0,
+              str(r)[:160])
+        # 吊销后的密钥：401，且写操作不执行。这里是开放模式——不拦的话，它就按「本机即管理员」执行了
+        st, r = http_post_json(port, "/api/agent-gw/register", {"name": "r214-revoked"})
+        dead_key = r.get("agent_key", "")
+        dead_id = (r.get("agent") or {}).get("id") or next(
+            (a.get("id") for a in (http_get(port, "/api/agent-gw/directory")[1].get("agents") or [])
+             if a.get("name") == "r214-revoked"), "")
+        st, r = http_post_json(port, "/api/agent-gw/revoke", {"agent_id": dead_id})
+        fp_dead = case_fingerprint(port, "cases/real", "游离赛")
+        st, r = http_post_json(port, "/api/action", {"action": "case.hypothesis", "params": {
+            "dir": "游离赛", "case_dir": "cases/real", "title": "written by a revoked key",
+            "rationale": "r", "expected": "e"}}, headers={"X-Agent-Key": dead_key})
+        check("R214 a revoked key is refused and writes nothing",
+              st == 401 and r.get("code") == "E_BAD_AGENT_KEY"
+              and case_fingerprint(port, "cases/real", "游离赛") == fp_dead,
+              f"{st} {str(r)[:100]} | {fp_dead} -> {case_fingerprint(port, 'cases/real', '游离赛')}")
+
+        # R214：排行榜 / 训练进度——此前只认「平台接受的真实提交」，本地解出的题不算，解了题的
+        #       比赛打开排行榜也是一片空白；六维以外的方向（ai）直接不统计。
+        print("== R214：排行榜计入本地解出 / 事件总数 / 投料口 / 前端静态检查 ==")
+        st, r = http_post_json(port, "/api/action", {"action": "challenge.register", "params": {
+            "dir": "游离赛", "name": "AI 题", "category": "ai", "slug": "aichal"}}, headers=auth)
+        for case_dir in ("cases/challenge", "cases/aichal"):
+            st, r = http_post_json(port, "/api/action", {"action": "case.status", "params": {
+                "dir": "游离赛", "case_dir": case_dir, "status": "solved"}}, headers=auth)
+        check("R214 fixture: two challenges solved locally (no platform submission)",
+              r.get("ok") is True, str(r)[:160])
+        st, lb = http_get(port, f"/api/leaderboard?dir={stray_q}&mode=individual")
+        prog = lb.get("progress") or {}
+        ai_row = next((c for c in prog.get("by_category", []) if c.get("category") == "ai"), {})
+        check("R214 leaderboard counts locally solved challenges (was blank without platform-accepted submits)",
+              st == 200 and lb.get("rows") == [] and prog.get("coverage", {}).get("solved_challenges") == 2
+              and prog.get("coverage", {}).get("total_challenges") == 3
+              and prog.get("sources") == {"platform": 0, "local": 2}
+              and (prog.get("by_operator") or [{}])[0].get("id") == "(本地)",
+              str(prog)[:260])
+        check("R214 leaderboard includes directions beyond the fixed six (ai)",
+              (prog.get("skill_axes") or [])[-1:] == ["ai"] and ai_row.get("solved") == 1
+              and ai_row.get("total") == 1, f"{prog.get('skill_axes')} {ai_row}")
+        import leaderboard as _lb_r214
+        nodb = _lb_r214._compute_progress(None, "游离赛", stray)
+        check("R214 leaderboard progress without a submissions database matches",
+              nodb.get("coverage") == prog.get("coverage")
+              and nodb.get("sources") == {"platform": 0, "local": 2}, str(nodb.get("coverage")))
+
+        # 事件总数：视图里的 events 只是末尾 300 条，运维操作页此前显示的「事件 N 条」数的是它
+        pad = [json.dumps({"time": "2026-12-01T00:00:00+00:00", "kind": "manual_note",
+                           "detail": {"text": f"pad {i}"}}) for i in range(300)]
+        with (stray / "events.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(pad) + "\n")
+        st, view = http_get(port, f"/api/competition?dir={stray_q}")
+        lines_n = sum(1 for ln in (stray / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip())
+        check("R214 competition view reports the real event count instead of the cached tail",
+              view.get("events_total") == lines_n and len(view.get("events") or []) <= 300,
+              f"total={view.get('events_total')} lines={lines_n} tail={len(view.get('events') or [])}")
+
+        # 投料口：页面此前写着「先建目录再放附件」，得自己去文件管理器里建；顶层 README 不能被当成题目
+        readme = stray / "inbox" / "README.md"
+        st, r = http_post_json(port, "/api/action", {"action": "competition.inbox_prepare", "params": {
+            "dir": "游离赛"}}, headers=auth)
+        check("R214 inbox/ can be created from the page", r.get("ok") is True and r.get("created") is True
+              and readme.is_file(), str(r)[:160])
+        st, s = http_get(port, f"/api/inbox/status?dir={stray_q}")
+        check("R214 inbox README is not listed as a pending challenge",
+              s.get("exists") is True and s.get("pending") == [], str(s))
+        (stray / "inbox" / "Box.zip").write_bytes(b"PK\x03\x04fake")
+        st, r = http_post_json(port, "/api/action", {"action": "competition.inbox_import", "params": {
+            "dir": "游离赛"}}, headers=auth)
+        imp = r.get("import") or {}
+        check("R214 inbox import skips the README and imports the real attachment",
+              r.get("ok") is True and len(imp.get("imported", [])) == 1 and readme.is_file()
+              and (stray / "inbox" / ".done" / "Box.zip").is_file(), str(imp)[:200])
+        readme_text = readme.read_text(encoding="utf-8")
+        st, r = http_post_json(port, "/api/action", {"action": "competition.inbox_prepare", "params": {
+            "dir": "游离赛"}}, headers=auth)
+        check("R214 inbox prepare is idempotent and never rewrites its README",
+              r.get("ok") is True and r.get("created") is False
+              and readme.read_text(encoding="utf-8") == readme_text, str(r)[:160])
+
+        # 前端静态检查（行为在浏览器里实测过，这里守住所依赖的代码不被改回去）
+        static_js = {p.relative_to(HERE).as_posix(): p.read_text(encoding="utf-8")
+                     for p in (HERE / "static").rglob("*.js")}
+        inline = [name for name, src in static_js.items()
+                  if re.search(r'\son(click|change|input|submit|keydown|load)="', strip_js_comments(src))]
+        check("R214 static js has no inline event handlers (CSP script-src 'self' leaves them dead)",
+              not inline, str(inline))
+        detail_src = static_js["static/views/detail.js"]
+        # 徽标的 class（badge b-<原始状态>）本来就该用原始值；这里只查显示出来的文字
+        check("R214 workspace tabs translate statuses / outcomes / candidate states / evidence kinds",
+              all(tok in detail_src for tok in ("caseStatusLabel(h.status)", "outcomeLabel(a.outcome)",
+                                                "candLabel(x.status)", "evidenceKindLabel(e.kind)"))
+              and not re.search(r">\$\{esc\((h\.status|a\.outcome|x\.status)\)}<", detail_src))
+        ops_src = static_js["static/views/ops.js"]
+        check("R214 workspace and ops pages ask for parameters with inline forms, not browser prompts",
+              "askInline(" in detail_src and "triagePolicyLabel(" in detail_src
+              and "id=\"eventForm\"" in ops_src
+              and not re.search(r"(?<![\w.])(prompt|alert)\(", strip_js_comments(detail_src))
+              and not re.search(r"(?<![\w.])(prompt|alert)\(", strip_js_comments(ops_src)))
+        ops_code = strip_js_comments(ops_src)
+        run_body = ops_code[ops_code.index("export function opsRun"):]
+        check("R214 ops page binds the docs-path save button in the tab that has the form",
+              "bindDocsPath();" in run_body and 'id="docsPathWrap"' in run_body)
+        check("R214 grade tab names ungraded challenges honestly and no longer points at a missing tab",
+              "模式与评分" not in ops_code and "实算分值" not in ops_code and "未分级" in ops_code
+              and "UNGRADED_AS = 3" in ops_code and 'doAction("competition.set_scoring"' in ops_code)
+        check("R214 register form offers ai and in-use categories with human labels",
+              '"forensics", "ai"' in ops_src and "预期(分钟)" in ops_src and "预估可解率" in ops_src
+              and "p_solve<input" not in ops_src and "competition.inbox_prepare" in ops_src)
+        lb_src = static_js["static/views/leaderboard.js"]
+        check("R214 training-mode switch is read by the leaderboard (was written and never used)",
+              'localStorage.removeItem("wb.lbMode")' in ops_src
+              and 'S.comp?.config?.mode === "team"' in lb_src and "progress.sources" in lb_src)
+        check("R214 timestamps are shown in local time (were the UTC wall clock, hours off outside UTC)",
+              'export { fmtTime } from "./timefmt.js";' in static_js["static/ui.js"]
+              and "getHours()" in static_js["static/timefmt.js"]
+              and not any('replace("T", " ")' in static_js[n] for n in
+                          ("static/views/board2.js", "static/views/env.js", "static/views/detail.js")))
+        ev_src = static_js["static/events.js"]
+        check("R214 events without a detail payload no longer render as 保持 ?",
+              'd.old === undefined && d.new === undefined' in ev_src
+              and "caseStatusLabel(status)" in static_js["static/views/pipeline.js"])
+        flags_src = static_js["static/views/flags.js"]
+        check("R214 Flag review page keeps the hunter's last result visible (redraw wiped it before)",
+              "refreshLastRun()" in flags_src and "lastRunHtml()" in flags_src
+              and "candLabel(r.x.status)" in flags_src)
+        # 测试客户端自己：写请求只在「请求还没发出去」时重试（一次 competition.sync 曾被重试成两遍）
+        import http.client as _http_client_r214
+        check("R214 test client retries a write only when the request never left the client",
+              _request_never_sent(urllib.error.URLError(OSError(10048, "address already in use")))
+              and _request_never_sent(urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused")))
+              and not _request_never_sent(_http_client_r214.RemoteDisconnected())
+              and not _request_never_sent(ConnectionResetError(10054, "reset"))
+              and not _request_never_sent(TimeoutError()))
+        # 服务端：没读请求体就回应的路径要把请求体读完。带着未读数据关闭连接时 TCP 发的是 RST，
+        # 客户端偶发「连接被重置」（实测约 1/600）；keep-alive 连接上残留的请求体会被当成下一个请求行。
+        import socket as _socket_r214
+
+        def _talk(sock, fh, payload: bytes) -> tuple[int, str, dict]:
+            """发一条请求、读一个应答：(状态码, 响应体, 响应头)。连接断了不抛——发送失败、对端
+            关闭、被重置都回 (0, "", 已读到的头)，由断言去判断这条连接此刻该不该断。"""
+            heads: dict = {}
+            try:
+                sock.sendall(payload)
+                status_line = fh.readline()
+                if not status_line:
+                    return 0, "", heads
+                while True:
+                    line = fh.readline()
+                    if line in (b"\r\n", b"\n", b""):
+                        break
+                    k, _, v = line.decode("latin-1").partition(":")
+                    heads[k.strip().lower()] = v.strip()
+                body = fh.read(int(heads.get("content-length", "0") or 0)).decode("utf-8", "replace")
+            except OSError:
+                return 0, "", heads
+            return int(status_line.split(b" ")[1]), body, heads
+
+        body_r214 = b'{"ping": 1}\n'
+        head_r214 = (b"POST /gw/bad-token/v1/x HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     b"Content-Type: application/json\r\nContent-Length: ")
+        next_r214 = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        with _socket_r214.create_connection(("127.0.0.1", port), timeout=15) as sk:
+            fh = sk.makefile("rb")
+            rejected = _talk(sk, fh, head_r214 + str(len(body_r214)).encode() + b"\r\n\r\n" + body_r214)
+            reused = _talk(sk, fh, next_r214 + b"Connection: close\r\n\r\n")
+        check("R214 early-error responses leave the keep-alive connection clean (leftover body was parsed as the next request)",
+              rejected[0] == 401 and "网关令牌" in rejected[1] and reused[0] == 200 and '"ok": true' in reused[1],
+              f"{rejected[0]} {rejected[1][:50]!r} then {reused[0]} {reused[1][:50]!r}")
+        check("R214 a fully sent body keeps the connection reusable, and the response does not claim otherwise",
+              rejected[0] == 401 and "close" not in rejected[2].get("connection", "").lower()
+              and reused[0] == 200, f"Connection: {rejected[2].get('connection')!r}, next={reused[0]}")
+        t0 = time.time()
+        with _socket_r214.create_connection(("127.0.0.1", port), timeout=15) as sk:
+            fh = sk.makefile("rb")
+            stalled = _talk(sk, fh, head_r214 + str(len(body_r214) + 1).encode() + b"\r\n\r\n" + body_r214)
+            declared = stalled[2].get("connection", "")
+            dropped = _talk(sk, fh, next_r214 + b"\r\n")
+        check("R214 a client that never finishes its body still gets the error, then the connection is dropped",
+              stalled[0] == 401 and dropped[0] == 0 and 0.5 < time.time() - t0 < 6,
+              f"{stalled[0]} after {time.time() - t0:.1f}s, next={dropped[0]}")
+        # 这条连接回完 401 服务端就关。应答里不声明的话，复用连接的客户端下一条请求换来的是
+        # 重置而不是应答（实测 150 次里 64 次；本脚本自己的裸客户端因此大约每两轮崩一轮）。
+        check("R214 a response after which the server hangs up says Connection: close",
+              stalled[0] == 401 and declared.lower() == "close", f"Connection: {declared!r}")
+        resets = sum(1 for _ in range(60)
+                     if http_post_json(port, "/gw/bad-token/v1/chat/completions", {"ping": 1})[0] == 0)
+        check("R214 early-rejected POSTs do not reset the connection", resets == 0, f"{resets}/60")
+        t0 = time.time()
+        st, r = http_post_json(port, "/api/agent-gw/claim", {"slug": "testc"},
+                               headers={"X-Agent-Key": "agw_x"})   # 不合法的密钥：只求走完「先读请求体再回 401」
+        waited = time.time() - t0
+        check("R214 routes that read the body themselves still answer at once (the pre-response drain must not wait again)",
+              st == 401 and waited < 0.6, f"{st} after {waited:.2f}s")
+        # 陪读必须覆盖所有应答路径，不只是 _send：本机免密登录成功（_send_session）此前带着没读的
+        # 请求体关连接——用同款客户端实测约 1/20 被重置，回归脚本大约每三轮崩一轮。
+        _rc.RUNTIME["auth_token"] = "r214-test-token"       # 假令牌：只为让免密登录走「签发会话」那条路
+        try:
+            follow = b"GET /api/agent-gw/hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            for label, first in (
+                    ("local login", b"POST /api/auth/local HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                    b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"),
+                    ("unauthenticated write", b"POST /api/agent-gw/invite HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                             b"Content-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ping\": 1}")):
+                with _socket_r214.create_connection(("127.0.0.1", port), timeout=15) as sk:
+                    fh = sk.makefile("rb")
+                    answered = _talk(sk, fh, first)
+                    reused = _talk(sk, fh, follow)
+                check(f"R214 {label} answers without leaving the request body on the connection",
+                      answered[0] in (200, 401) and reused[0] == 200,
+                      f"{answered[0]} Connection: {answered[2].get('connection')!r} then "
+                      f"{reused[0]} {reused[1][:40]!r}")
+            failed = sum(http_post_json(port, path, payload)[0] == 0
+                         for _ in range(200)
+                         for path, payload in (("/api/auth/local", {}), ("/api/agent-gw/invite", {"ping": 1})))
+            check("R214 local login and unauthenticated writes never reset the connection (was about 1 in 20)",
+                  failed == 0, f"{failed}/400")
+        finally:
+            _rc.RUNTIME["auth_token"] = ""
+        check("R214 no request failed at the connection layer in the whole run",
+              not NETWORK_FAILURES, "; ".join(NETWORK_FAILURES[:4]))
 
         httpd.shutdown()
         print(f"\n结果：{PASS} 通过 / {FAIL} 失败")

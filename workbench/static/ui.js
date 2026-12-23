@@ -47,10 +47,9 @@ export function restoreDetailForms(snap) {
     try { els[snap.focus].focus(); } catch (e) { /* 元素可能已被替换 */ }
   }
 }
-export function fmtTime(t) {
-  if (!t) return "";
-  return String(t).replace("T", " ").slice(0, 19);
-}
+/* R214：时间显示搬到 timefmt.js（纯函数，Node 里能直接测）——此前这里只是去掉 T 再截 19 位，
+ * 所有记录都按 UTC 钟面显示，在 UTC+8 的机器上整页时间差 8 小时。 */
+export { fmtTime } from "./timefmt.js";
 export function toast(msg, kind = "info") {
   // kind: info | err | ok | warn —— 队列式，互不覆盖
   if (kind === true) kind = "err";

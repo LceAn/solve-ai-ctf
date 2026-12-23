@@ -1,6 +1,6 @@
 /* ---------------- ⑧ 比赛动作 ---------------- */
 import { S } from "../state.js";
-import { $, $$, esc, toast } from "../ui.js";
+import { $, $$, esc, fmtTime, toast } from "../ui.js";
 import { authHeaders, api, post, apiFetch } from "../api.js";
 import { TaskUI } from "./tasks.js";
 import { doAction, loadCompetition, setTab } from "../app.js";
@@ -26,11 +26,15 @@ export function renderOps() {
      grades: opsGrades, opsrun: opsRun }[S.otab] || opsAgents)(plat);
 }
 
+/* platform.status 是程序写进去的英文（platform_agent.py 只写 auto-configured），页面上改成人话 */
+const PLAT_STATUS_LABEL = { "auto-configured": "已自动对接", unconfigured: "未对接" };
+
 export function platRows(plat) {
   const archived = plat.migration?.status === "archived" || plat.submission_mode === "browser_ui";
   const platColor = archived ? "#fbbf24" : plat.status === "auto-configured" ? "#34d399"
     : plat.status && plat.status !== "unconfigured" ? "#fbbf24" : "#94a3b8";
-  const displayStatus = archived ? "需浏览器 UI 提交" : (plat.status || "unconfigured");
+  const rawStatus = plat.status || "unconfigured";
+  const displayStatus = archived ? "需浏览器 UI 提交" : (PLAT_STATUS_LABEL[rawStatus] || rawStatus);
   return `
     <table>
       <tr><th>状态</th><td><span class="badge" style="--b-c:${platColor}">${esc(displayStatus)}</span></td></tr>
@@ -100,11 +104,11 @@ export function opsAgents(plat) {
         <div class="ag-top">
           <span class="oc-ic">🔌</span>
           <div class="ag-tt"><b>自动对接平台</b>
-            <p class="muted">探测平台 API 形态（CTFd 系优先）→ 自动写入提交脚本配置（platform 段）。完成后先用 submitter dry-run 验证提交端点，再放行 --live。</p></div>
+            <p class="muted">自动识别平台类型（CTFd 系优先）并写好提交配置。完成后先到「Flag 审核」做一次演练提交，确认能通再真实提交。</p></div>
         </div>
         <span class="ag-badge" data-agent-badge="platform-agent"></span>
         <button id="agentPlat" class="primary">派发对接代理</button>
-        <p class="muted" style="margin:8px 0 0">前置：环境变量设置平台令牌（见下方状态表）。</p>
+        <p class="muted" style="margin:8px 0 0">前置：先用环境变量设置平台令牌（变量名见下方「平台状态」）。</p>
       </div>
       <div class="panel agent-big" style="--oc:var(--teal)">
         <div class="ag-top">
@@ -117,7 +121,7 @@ export function opsAgents(plat) {
           <input id="fetchCats" placeholder="类别过滤 web,crypto" style="flex:1;min-width:150px">
         </div>
         <button id="agentFetch" class="primary">派发抓题代理</button>
-        <p class="muted" style="margin:8px 0 0">前置：平台对接完成（或人工填好 platform.challenges）。</p>
+        <p class="muted" style="margin:8px 0 0">前置：平台对接完成，或题目已经手动注册。</p>
       </div>
     </div>
     <div class="panel agent-big" style="--oc:var(--pink)">
@@ -138,12 +142,14 @@ export function opsAgents(plat) {
       ${platRows(plat)}
     </div>`;
   bindAgentButtons();
-  if (typeof bindDocsPath === "function") bindDocsPath();
 }
 
 /* ---- 子页签 2：注册题目 ---- */
 export function opsRegister(plat) {
   const body = $("#opsBody");
+  // 类别下拉：固定几类 + 这场比赛里已经在用的类别（如 ai）——否则已有的题在下拉里选不回来
+  const cats = [...new Set(["crypto", "pwn", "reverse", "web", "misc", "forensics", "ai",
+    ...(S.comp?.challenges || []).map((c) => String(c.category || "").toLowerCase()).filter(Boolean)])];
   body.innerHTML = `
     <div class="panel" id="inboxPanel">
       <h3>📥 半接入比赛：附件投料口 <span class="muted">平台登录不在你手里也能开赛</span></h3>
@@ -154,15 +160,14 @@ export function opsRegister(plat) {
       <div class="row" id="inboxStatus"><span class="muted">检查 inbox/…</span></div>
     </div>
     <div class="panel">
-      <h3>注册新题目 <span class="muted">add-challenge · 常用字段在前，其余按需</span></h3>
+      <h3>注册新题目 <span class="muted">常用字段在前，其余按需</span></h3>
       <form id="regForm">
         <div class="form-sec">
           <div class="fs-lbl">基本信息</div>
           <div class="fgrid c3">
             <label class="f">题目名 *<input name="name" required></label>
             <label class="f">类别 *
-              <select name="category"><option>crypto</option><option>pwn</option><option>reverse</option>
-              <option>web</option><option>misc</option><option>forensics</option></select></label>
+              <select name="category">${cats.map((c) => `<option>${esc(c)}</option>`).join("")}</select></label>
             <label class="f">slug（留空自动）<input name="slug"></label>
           </div>
         </div>
@@ -170,10 +175,12 @@ export function opsRegister(plat) {
           <div class="fs-lbl">评分与平台</div>
           <div class="fgrid c5">
             <label class="f">平台题目 ID<input name="challenge_id"></label>
-            <label class="f">难度<input name="difficulty" placeholder="Easy…"></label>
+            <label class="f" title="自由填写，如 Easy / Medium / Hard">难度
+              <input name="difficulty" list="difficultyList" placeholder="Easy…">
+              <datalist id="difficultyList"><option>Easy</option><option>Medium</option><option>Hard</option></datalist></label>
             <label class="f">分值<input name="points" type="number" step="1"></label>
-            <label class="f">预期(分)<input name="expected_minutes" type="number" step="1" value="30"></label>
-            <label class="f">p_solve<input name="p_solve" type="number" step="0.05" value="0.3" min="0" max="1"></label>
+            <label class="f" title="预计解出这道题需要多少分钟，用于排解题顺序">预期(分钟)<input name="expected_minutes" type="number" step="1" value="30"></label>
+            <label class="f" title="预估能解出的概率（0–1），用于排解题顺序">预估可解率<input name="p_solve" type="number" step="0.05" value="0.3" min="0" max="1"></label>
           </div>
         </div>
         <div class="form-sec">
@@ -202,14 +209,21 @@ export function opsRegister(plat) {
     const r = await doAction("challenge.register", params);
     if (r.ok) { await loadCompetition(); renderOps(); }
   };
-  // R173：投料口状态 + 一键导入
+  // R173：投料口状态 + 一键导入；R214：目录不存在时可以直接建好，不用自己去文件管理器里建
   const inboxHost = document.getElementById("inboxStatus");
   if (inboxHost) api(`/api/inbox/status?dir=${encodeURIComponent(S.dir)}`).then((st) => {
     if (!st.exists) {
-      inboxHost.innerHTML = `<span class="muted">inbox/ 还不存在——先建目录再放附件，放好后回到本页点「重新检查」。
-        <button class="small" id="inboxRecheck" style="margin-left:8px">重新检查</button></span>`;
+      inboxHost.innerHTML = `<span class="muted">还没有 inbox/ 目录——点一下建好，再把附件放进去。</span>
+        <button class="small primary" id="inboxPrepare">📁 创建 inbox/</button>`;
+      const pb = document.getElementById("inboxPrepare");
+      if (pb) pb.onclick = async () => {
+        pb.disabled = true; pb.textContent = "创建中…";
+        const r = await post("competition.inbox_prepare", { dir: S.dir });
+        if (r.ok) { toast("inbox/ 已建好，把附件放进去再回来导入 ✓"); renderOps(); }
+        else { toast(r.error || "创建失败", true); pb.disabled = false; pb.textContent = "📁 创建 inbox/"; }
+      };
     } else if (!st.pending.length) {
-      inboxHost.innerHTML = `<span class="muted">inbox/ 为空（待导入的附件会列在这里；已导入的原件归档在 inbox/.done/）。
+      inboxHost.innerHTML = `<span class="muted">inbox/ 为空——把附件放进去后点「重新检查」（已导入的原件归档在 inbox/.done/）。
         <button class="small" id="inboxRecheck">重新检查</button></span>`;
     } else {
       inboxHost.innerHTML = `
@@ -235,65 +249,74 @@ export function opsRegister(plat) {
 }
 
 /* ---- 子页签 3：训练模式 ----
- * 平台定位：CTF 解题训练系统。本子页签不再暴露竞技评分策略（dynamic/static/decay/
- * first_blood_bonus），而是组织三种训练场景：自由练习 / 模拟赛 / 复盘。
- * 评分策略仍由 case.difficulty_grade 驱动（见「难度分级」子页签），
- * 后端 set_mode/set_scoring 动作保留兼容，但前端不再提供评分策略 UI。
+ * 平台定位：CTF 解题训练系统。这里不暴露竞技评分策略（dynamic/static/decay/
+ * first_blood_bonus），只组织三种训练场景：自由练习 / 模拟赛 / 复盘。
+ * R214：此前这个开关写进 competition.json 的 mode 后没有任何地方读——排行榜页面用的是
+ * 自己存在浏览器里的一页签。现在排行榜默认跟随比赛模式，在那个页面手动切过则优先。
+ * 难度与基础分值都在「难度分级」子页签（原来两处互相指路，被指的「模式与评分」早已不存在）。
  */
+const MODE_LABEL = { individual: "自由练习", timed: "限时模拟", team: "模拟赛" };
+
 export function opsScoring(plat) {
   const body = $("#opsBody");
   const cfg = S.comp?.config || {};
   const mode = cfg.mode || "individual";
   const teams = cfg.teams || [];
+  const current = mode === "team" ? "team" : "individual";   // 旧数据里的 timed 归到自由练习
   const modes = [
     { id: "individual", icon: "📖", label: "自由练习",
-      hint: "无时限 · 按 operator 个人进度统计 · 适合刷题与技能补强" },
+      hint: "无时限 · 按个人进度统计 · 适合刷题与技能补强" },
     { id: "team", icon: "🤝", label: "模拟赛",
-      hint: "组队限时模拟 · 按 training group 聚合 · 适合赛前备战" },
+      hint: "组队限时模拟 · 按训练小组聚合统计 · 适合赛前备战" },
     { id: "review", icon: "🔄", label: "复盘",
-      hint: "跳转时间线 + 训练进度仪表盘 · 复盘历史提交与薄弱方向" },
+      hint: "打开时间线与排行榜 · 复盘历史提交与薄弱方向" },
   ];
   body.innerHTML = `
     <div class="panel">
       <h3>训练模式 <span class="muted">自由练习 / 模拟赛 / 复盘</span></h3>
       <div class="row" role="tablist" aria-label="训练模式">
-        ${modes.map((m) =>
-          `<button data-mode="${m.id}" data-is-review="${m.id === "review"}" class="op-card mode-seg ${mode === m.id || (m.id === "individual" && mode === "timed") ? "on" : ""}" style="--oc:var(--accent);width:auto;flex:1;max-width:240px" role="tab" aria-selected="${mode === m.id}">
+        ${modes.map((m) => {
+          const on = m.id === current;
+          return `<button data-mode="${m.id}" data-is-review="${m.id === "review"}" class="op-card mode-seg ${on ? "on" : ""}" style="--oc:var(--accent);width:auto;flex:1;max-width:240px" role="tab" aria-selected="${on}">
             <span class="oc-ic">${m.icon}</span>
             <span class="oc-tt">${m.label}<small>${m.hint}</small></span>
-          </button>`).join("")}
+          </button>`;
+        }).join("")}
       </div>
-      <p class="muted" style="margin:8px 0 0">当前： <code>${esc(mode)}</code> · 自由练习与模拟赛切换会写入 competition.json 顶层 mode 字段；复盘模式不切换 mode，直接跳转时间线。</p>
+      <p class="muted" style="margin:8px 0 0">当前：<b>${esc(MODE_LABEL[mode] || mode)}</b>。模式决定「排行榜」默认按个人还是按小组统计；「复盘」不改模式，直接打开时间线。</p>
     </div>
     <div class="panel">
-      <h3>训练小组 <span class="muted">teams[] · 模拟赛模式下用于组队统计</span></h3>
+      <h3>训练小组 <span class="muted">模拟赛下按小组统计</span></h3>
       ${teams.length ? `
         <table style="margin-bottom:12px">
-          <tr><th>team_id</th><th>name</th><th>color</th><th>创建</th></tr>
+          <tr><th>编号</th><th>名称</th><th>颜色</th><th>创建时间</th></tr>
           ${teams.map((t) => `<tr><td class="mono">${esc(t.team_id || t.id || "")}</td>
             <td>${esc(t.name || "")}</td>
-            <td><span class="cat-dot" style="background:${esc(t.color || "#4f8cff")}"></span> <code>${esc(t.color || "")}</code></td>
-            <td class="muted">${esc(t.created_at || "")}</td></tr>`).join("")}
+            <td><span class="cat-dot" style="background:${esc(t.color || "#4f8cff")}" title="${esc(t.color || "")}"></span></td>
+            <td class="muted">${esc(t.created_at ? fmtTime(t.created_at) : "")}</td></tr>`).join("")}
         </table>` : `<p class="muted">还没有训练小组，使用下方表单添加。</p>`}
       <form id="teamForm" class="row" aria-label="添加训练小组">
-        <label class="f" style="min-width:140px">team_id（留空自动）<input name="team_id" placeholder="auto"></label>
+        <label class="f" style="min-width:140px">编号（留空自动）<input name="team_id" placeholder="自动"></label>
         <label class="f" style="flex:1;min-width:180px">名称 *<input name="name" required placeholder="例如：赛前备战组"></label>
         <label class="f" style="min-width:120px">颜色<input name="color" type="color" value="#4f8cff"></label>
         <button class="primary">添加小组</button>
       </form>
     </div>
     <div class="panel" style="border-color:rgba(79,140,255,.4);background:rgba(79,140,255,.05)">
-      <h3>📌 评分说明</h3>
-      <p class="muted" style="margin:0">本系统是 CTF 解题训练工具，不暴露竞技评分策略（dynamic/static/decay/first_blood_bonus）。
-      题目难度由 <code>case.difficulty_grade</code>（1-5 星，见「难度分级」子页签）标识；训练进度由
-      <code>/api/leaderboard?mode=individual</code> 的 <code>progress</code> 字段（六维技能雷达 + 类别覆盖率 + 近 7 天活跃）呈现。
-      如需调整难度基础分值，请使用「难度分级」子页签。</p>
+      <h3>📌 难度与分值怎么算</h3>
+      <p class="muted" style="margin:0">每道题可以标 1–5 星，排行榜按星级取基础分值；没标星级的题按「中等」计。
+        训练进度（技能雷达、各方向覆盖率、近 7 天活跃）在「排行榜」页。
+        <a href="#" id="gotoGrades">去调整难度与分值 →</a></p>
     </div>`;
   $$("#opsBody .mode-seg").forEach((b) => b.onclick = async () => {
     if (b.dataset.isReview === "true") { setTab("timeline"); return; }
+    if (b.dataset.mode === current) return;
     const r = await doAction("competition.set_mode", { mode: b.dataset.mode }, { noReload: true });
-    if (r.ok) { await loadCompetition(); renderOps(); }
+    if (r.ok) { localStorage.removeItem("wb.lbMode");   // 排行榜回到跟随比赛模式
+      await loadCompetition(); renderOps(); }
   });
+  const gg = $("#gotoGrades");
+  if (gg) gg.onclick = (e) => { e.preventDefault(); localStorage.setItem("wb.otab", "grades"); renderOps(); };
   const teamForm = $("#teamForm");
   if (teamForm) teamForm.onsubmit = async (e) => {
     e.preventDefault();
@@ -306,65 +329,88 @@ export function opsScoring(plat) {
   };
 }
 
-/* ---- 子页签 4：难度分级 ---- */
+/* ---- 子页签 4：难度分级 ----
+ * R214：没标星级的题此前按「1 星」显示，排行榜实际按「中等」计分（leaderboard._base_points），
+ * 页面和排行榜对不上；「实算分值（动态）」也没有任何动态成分。现在：未分级单独标出并说明
+ * 按中等计；基础分值可以直接改（competition.set_scoring），不用再去找不存在的「模式与评分」。
+ */
+const GRADE_NAMES = ["", "入门", "简单", "中等", "进阶", "困难"];
+const GRADE_COLORS = ["#94a3b8", "#34d399", "#2dd4bf", "#fbbf24", "#fb923c", "#f87171"];
+const DEFAULT_BASE = { 1: 100, 2: 200, 3: 300, 4: 400, 5: 500 };
+const UNGRADED_AS = 3;   // 未分级在排行榜里按这个星级计分
+
 export function opsGrades(plat) {
   const body = $("#opsBody");
   const chs = S.comp?.challenges || [];
-  const gradeLabel = (g) => "★".repeat(g || 1) + " " + ({ 1: "入门", 2: "简单", 3: "中等", 4: "进阶", 5: "困难" })[g || 1];
-  const gradeColor = (g) => ["", "#34d399", "#2dd4bf", "#fbbf24", "#fb923c", "#f87171"][g || 1];
   const cfg = S.comp?.config || {};
-  const scoring = cfg.scoring || { base_by_difficulty: { 1: 100, 2: 200, 3: 300, 4: 400, 5: 500 } };
-  const base = scoring.base_by_difficulty || { 1: 100, 2: 200, 3: 300, 4: 400, 5: 500 };
+  const base = Object.assign({}, DEFAULT_BASE, cfg.scoring?.base_by_difficulty || {});
+  const baseOf = (g) => Number(base[g] ?? g * 100);
+  const gradeOf = (c) => Number(c.difficulty_grade ?? c.case?.difficulty_grade ?? 0);   // 0 = 未分级
+  const stars = (g) => "★".repeat(g) + "☆".repeat(5 - g);
+  const ungraded = chs.filter((c) => !gradeOf(c)).length;
   body.innerHTML = `
     <div class="panel">
-      <h3>难度分级体系 <span class="muted">每题 1-5 星 · 驱动动态评分基础分值</span></h3>
-      <table>
-        <tr><th>星级</th><th>标签</th><th>基础分值</th><th>当前题数</th></tr>
-        ${[1, 2, 3, 4, 5].map((g) => {
-          const n = chs.filter((c) => (c.difficulty_grade || c.case?.difficulty_grade) === g).length;
-          return `<tr><td><span style="color:${gradeColor(g)}">★${g}</span></td>
-            <td>${gradeLabel(g)}</td>
-            <td class="mono">${base[g] ?? g * 100}</td>
-            <td>${n}</td></tr>`;
-        }).join("")}
+      <h3>难度分级体系 <span class="muted">每题 1–5 星 · 排行榜按星级取基础分值</span></h3>
+      <table style="max-width:680px">
+        <tr><th>星级</th><th>标签</th><th>基础分值</th><th>这一星的题</th></tr>
+        ${[1, 2, 3, 4, 5].map((g) => `<tr><td><span style="color:${GRADE_COLORS[g]}">${stars(g)}</span></td>
+          <td>${GRADE_NAMES[g]}</td>
+          <td><input class="base-input" data-grade="${g}" type="number" min="0" step="10" value="${baseOf(g)}"
+            aria-label="${GRADE_NAMES[g]}的基础分值" style="width:96px"></td>
+          <td>${chs.filter((c) => gradeOf(c) === g).length}</td></tr>`).join("")}
       </table>
-      <p class="muted" style="margin:8px 0 0">调整分值请到「模式与评分」子页签；调整某题难度请用下方表格或题目详情。</p>
+      <div class="row" style="margin:10px 0 0;align-items:center">
+        <button type="button" class="small primary" id="baseSave">保存基础分值</button>
+        <span class="muted">只影响排行榜的训练分，不改平台上的题目分值。</span>
+      </div>
+      ${ungraded ? `<p class="muted" style="margin:8px 0 0">有 ${ungraded} 道题还没分级，排行榜按「中等」计（基础分值 ${baseOf(UNGRADED_AS)}）。在下面逐题选星级即可。</p>` : ""}
     </div>
     <div class="panel">
-      <h3>逐题分级 <span class="muted">case.set_grade · 写入 case.json challenge.difficulty_grade</span></h3>
+      <h3>逐题分级 <span class="muted">星级会同步写进题目记录</span></h3>
       ${chs.length ? `
         <table>
-          <tr><th>题目</th><th>类别</th><th>当前分值</th><th>难度</th><th>实算分值（动态）</th><th>调整</th></tr>
+          <tr><th>题目</th><th>类别</th><th>平台分值</th><th>难度</th><th>计分基础分值</th><th>调整</th></tr>
           ${chs.map((c) => {
-            const g = c.difficulty_grade || c.case?.difficulty_grade || 1;
-            const pts = c.points ?? 0;
+            const g = gradeOf(c);
             return `<tr data-slug="${esc(c.slug)}">
               <td>${esc(c.name)} <span class="muted">${esc(c.slug)}</span></td>
-              <td><span class="cat-dot" style="background:${esc(c.case?.category_color || "#4f8cff")}"></span>${esc(c.category)}</td>
-              <td class="mono">${pts}</td>
-              <td><span class="star" style="color:${gradeColor(g)}">${"★".repeat(g)}${"☆".repeat(5 - g)}</span></td>
-              <td class="mono">${base[g] ?? pts}</td>
+              <td>${esc(c.category)}</td>
+              <td class="mono">${c.points ?? 0}</td>
+              <td>${g ? `<span class="star" style="color:${GRADE_COLORS[g]}">${stars(g)}</span> ${GRADE_NAMES[g]}`
+                : '<span class="muted">未分级</span>'}</td>
+              <td class="mono">${baseOf(g || UNGRADED_AS)}</td>
               <td>
                 <select class="grade-select" data-slug="${esc(c.slug)}" aria-label="调整 ${esc(c.name)} 难度">
+                  <option value="" ${g ? "" : "selected"}>未分级</option>
                   ${[1, 2, 3, 4, 5].map((gg) =>
-                    `<option value="${gg}" ${gg === g ? "selected" : ""}>★${gg} ${gradeLabel(gg).split(" ").slice(1).join(" ")}</option>`
-                  ).join("")}
+                    `<option value="${gg}" ${gg === g ? "selected" : ""}>${stars(gg)} ${GRADE_NAMES[gg]}</option>`).join("")}
                 </select>
               </td></tr>`;
           }).join("")}
         </table>` : `<p class="muted">还没有题目，请先到「注册题目」子页签添加。</p>`}
     </div>`;
+  $("#baseSave").onclick = async () => {
+    const next = Object.fromEntries($$("#opsBody .base-input").map((i) =>
+      [i.dataset.grade, Math.max(0, Number(i.value) || 0)]));
+    const r = await doAction("competition.set_scoring", { base_by_difficulty: next }, { noReload: true, quiet: true });
+    if (r.ok) { toast("基础分值已保存 ✓"); await loadCompetition(); renderOps(); }
+  };
   $$("#opsBody .grade-select").forEach((sel) => sel.onchange = async (e) => {
-    const slug = e.target.dataset.slug;
     const grade = parseInt(e.target.value, 10);
-    const r = await doAction("case.set_grade", { slug, grade }, { noReload: true });
+    if (!grade) { renderOps(); return; }   // 后端只收 1–5：选回「未分级」只是恢复显示
+    const r = await doAction("case.set_grade", { slug: sel.dataset.slug, grade }, { noReload: true });
     if (r.ok) { await loadCompetition(); renderOps(); }
   });
 }
 
 /* ---- 子页签 5：运维操作 ---- */
+const EVENT_KINDS = [["manual_note", "备注"], ["manual_milestone", "里程碑"],
+  ["manual_blocker", "阻塞"], ["manual_decision", "决策"]];
+
 export function opsRun(plat) {
   const body = $("#opsBody");
+  // 事件总数由接口单独给出；S.comp.events 只是末尾一段（最多 300 条），此前显示的「事件 N 条」数的是它
+  const eventsN = S.comp?.events_total ?? (S.comp?.events || []).length;
   body.innerHTML = `
     <div class="cols">
       <div class="col-main">
@@ -372,7 +418,7 @@ export function opsRun(plat) {
           <h3>比赛级操作</h3>
           <button id="prioBtn" class="op-card" style="--oc:var(--purple);width:100%">
             <span class="oc-ic">🧮</span>
-            <span class="oc-tt">重算解题优先级<small>P×分值×时间价值 ÷ 预期耗时</small></span>
+            <span class="oc-tt">重算解题优先级<small>按 预估可解率 × 分值 × 时间价值 ÷ 预期耗时 重排</small></span>
           </button>
           <button id="dashBtn" class="op-card" style="--oc:var(--teal);width:100%;margin-top:8px">
             <span class="oc-ic">🖥️</span>
@@ -380,12 +426,23 @@ export function opsRun(plat) {
           </button>
           <button id="reportBtn" class="op-card" style="--oc:var(--pink);width:100%;margin-top:8px">
             <span class="oc-ic">📄</span>
-            <span class="oc-tt">导出复盘报告<small>比赛级 report（右终端看输出）</small></span>
+            <span class="oc-tt">导出复盘报告<small>比赛级 report，输出显示在右侧「动作输出」</small></span>
           </button>
           <button id="eventBtn" class="op-card" style="--oc:var(--orange);width:100%;margin-top:8px">
             <span class="oc-ic">📌</span>
-            <span class="oc-tt">追加比赛事件<small>写入 events.jsonl 审计流</small></span>
+            <span class="oc-tt">追加比赛事件<small>记一笔备注 / 里程碑 / 阻塞，会出现在时间线里</small></span>
           </button>
+          <div id="eventForm" class="hidden" style="margin-top:8px;padding:10px 12px;border:1px dashed var(--border);border-radius:8px">
+            <div class="row" style="margin:0 0 6px">
+              <label class="f" style="min-width:150px">类型
+                <select id="eventKind">${EVENT_KINDS.map(([k, lbl]) => `<option value="${k}">${lbl}</option>`).join("")}</select></label>
+            </div>
+            <textarea id="eventDetail" rows="2" placeholder="写点什么…" style="width:100%"></textarea>
+            <div class="row" style="margin:6px 0 0">
+              <button id="eventSave" class="small primary">写入事件</button>
+              <button id="eventCancel" class="small">取消</button>
+            </div>
+          </div>
           <div id="docsPathWrap" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border, #2a3140)">
             <h4 style="margin:0 0 6px">本地文档路径</h4>
             <p class="muted" style="margin:0 0 6px;font-size:12px">指向比赛资料目录（本机任意路径，只读浏览），保存后「文档 / WP」页列出该目录文件。</p>
@@ -400,8 +457,10 @@ export function opsRun(plat) {
         <div class="panel">
           <h3>目录状态</h3>
           <p class="muted" style="margin:0;line-height:1.8">比赛/${esc(S.dir)}<br>
-          ${S.comp.configured ? "✅ 已初始化（competition.json）" : "⛔ 未初始化：先 competition.py init"}
-          <br>事件 ${(S.comp.events || []).length} 条 · 文档 ${(S.comp.docs || []).length} 篇</p>
+          ${S.comp.configured
+            ? "✅ 已初始化（competition.json）"
+            : `⛔ 还没有初始化 <button type="button" class="small" id="gotoAdopt" style="margin-left:6px">去「比赛总览」初始化</button>`}
+          <br>事件 ${eventsN} 条 · 文档 ${(S.comp.docs || []).length} 篇</p>
         </div>
       </div>
       <div class="col-side">
@@ -417,10 +476,22 @@ ${esc((S.result.stdout || "") + (S.result.stderr ? " | [stderr] | " + S.result.s
   const rb = document.getElementById("reportBtn");
   if (rb) rb.onclick = () => doAction("competition.report", {});
   $("#dashBtn").onclick = () => doAction("competition.dashboard", {}, { noReload: true });
-  $("#eventBtn").onclick = async () => {
-    const kind = prompt("事件 kind（如 manual_note）：");
-    if (!kind) return;
-    const detail = prompt("detail（可选）：") || undefined;
-    doAction("competition.event", { kind, detail });
+  const ga = document.getElementById("gotoAdopt");
+  if (ga) ga.onclick = () => setTab("board");
+  // R214：追加事件改为页内小表单。此前连弹两个浏览器 prompt() 问「事件 kind」「detail」，
+  // 是开发者口径，而且浏览器一旦记下「阻止此页再显示对话框」按钮就永久没反应。
+  const form = document.getElementById("eventForm");
+  $("#eventBtn").onclick = () => {
+    form.classList.toggle("hidden");
+    if (!form.classList.contains("hidden")) document.getElementById("eventDetail").focus();
   };
+  document.getElementById("eventCancel").onclick = () => { form.classList.add("hidden"); };
+  document.getElementById("eventSave").onclick = async () => {
+    const kind = document.getElementById("eventKind").value;
+    const detail = document.getElementById("eventDetail").value.trim();
+    if (!detail) return toast("写点什么再保存", true);
+    const r = await doAction("competition.event", { kind, detail });
+    if (r.ok) { form.classList.add("hidden"); document.getElementById("eventDetail").value = ""; }
+  };
+  if (typeof bindDocsPath === "function") bindDocsPath();
 }

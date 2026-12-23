@@ -142,6 +142,8 @@ python 启动工作台.py
 
 放好后：**比赛管理 → 注册题目 → 「📥 导入 N 个附件为题目」** 一键完成
 注册题目 → 建 case → 附件 sha256 入库（幂等，重跑只导新题；原件归档 `inbox/.done/` 不删）。
+`inbox/` 不用自己建：那一页发现它不存在时会直接给「📁 创建 inbox/」按钮；顶层的 `README.md` 是投料口说明，
+不会被当成题目导入。
 分类按扩展名保守猜测（.pcap→forensics、.apk→reverse…，猜不中 misc，meta.json 可覆盖）。
 
 之后照常走解题流程；flag 不交平台：候选 validate 即本地确认，交付用「打包交付」导出脱敏 zip。

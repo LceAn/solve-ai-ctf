@@ -6,7 +6,10 @@ import { statusLabel, catColor, statusColor } from "./board.js";
 import { openSubmitModal } from "./flags.js";
 import { imageBadge, dockerStateLabel } from "./env.js";
 // R213：事件文案（原 detail.js / sse.js / pipeline.js 各有一份且互相不全）收敛到 events.js
-import { evLabel } from "../events.js";
+// R214：假设 / 尝试 / 候选 / 证据 / 提交结果的词表也取自 events.js——此前这几个页签直接显示
+//       rejected、success、validated、observation 这类内部标识符
+import { evLabel, caseStatusLabel, outcomeLabel, candLabel, evidenceKindLabel, submissionLabel,
+  sourceLabel } from "../events.js";
 import { doAction, loadCase, loadCompetition, refreshCase, setTab } from "../app.js";
 
 export const DETAIL_TABS = [
@@ -223,13 +226,14 @@ export async function renderDetail() {
   const k = S.caseData;
   const enums = S.comp.enums;
   const status = k?.status;
+  const parts = participantsOf(k);
   head.innerHTML = `
     <div class="panel challenge-heading">
       <div class="challenge-identity">
         <div><span class="challenge-kicker">${esc((c.category || "misc").toUpperCase())}</span>
           <h3>${esc(c.name)}</h3>
-          <div class="challenge-meta">${esc(c.slug)} · ${c.points ?? "?"} 分${c.difficulty ? ` · ${esc(c.difficulty)}` : ""}${k?.attempts?.length
-            ? ` · ${new Set(k.attempts.map((a) => agentOf(a, "action")).filter(Boolean)).size} 位参与者` : ""}</div>
+          <div class="challenge-meta">${esc(c.slug)} · ${c.points ?? "?"} 分${c.difficulty ? ` · ${esc(c.difficulty)}` : ""}${parts.size
+            ? ` · ${parts.size} 位参与者` : ""}</div>
         </div>
         <span class="badge" style="--b-c:${statusColor(status || "new")}">${esc(statusLabel(status || "new"))}</span>
       </div>
@@ -243,18 +247,19 @@ export async function renderDetail() {
         <button id="writeupBtn" class="small">生成 WP 草稿</button>
         <button id="summaryBtn" class="small">生成总结</button>
       </div>
+      <div id="headAsk"></div>
       ${k?.blocked_on ? `<p style="color:var(--red);margin:6px 0 0">⛔ blocked：${esc(k.blocked_on)}</p>` : ""}
     </div>`;
   $("#statusBtn").onclick = () => doAction("case.status",
     { case_dir: S.caseDir, status: $("#statusSel").value });
-  $("#triageBtn").onclick = async () => {
-    const t = prompt("要分诊的目标（比赛目录内相对路径，如 artifacts/xxx.zip 或 case 内路径）：", `${S.caseDir}/artifacts`);
-    if (t) doAction("case.triage", { case_dir: S.caseDir, target: t });
-  };
-  $("#scanBtn").onclick = async () => {
-    const r = prompt("扫描根目录（比赛目录内相对路径）：", S.caseDir);
-    if (r) doAction("case.scan_flags", { case_dir: S.caseDir, search_root: r, store: true });
-  };
+  $("#triageBtn").onclick = () => askInline($("#headAsk"), {
+    label: "分诊目标", value: `${S.caseDir}/artifacts`, button: "开始分诊",
+    hint: "比赛目录内的相对路径，如 artifacts/xxx.zip 或 case 内路径。只做静态分析，不执行、不解压附件。",
+    submit: (t) => doAction("case.triage", { case_dir: S.caseDir, target: t }) });
+  $("#scanBtn").onclick = () => askInline($("#headAsk"), {
+    label: "扫描根目录", value: S.caseDir, button: "开始扫描",
+    hint: "比赛目录内的相对路径。找到的 flag 候选会登记到本题，等你在「Flag 历史」里校验。",
+    submit: (r) => doAction("case.scan_flags", { case_dir: S.caseDir, search_root: r, store: true }) });
   $("#summaryBtn").onclick = () => doAction("case.summary", { case_dir: S.caseDir });
   $("#writeupBtn").onclick = () => doAction("case.writeup", { case_dir: S.caseDir });
 
@@ -306,6 +311,62 @@ export async function renderDetail() {
 }
 
 /* ---- 概览：状态流 + 题面 + 分诊摘要 + 工作区统计 ---- */
+
+/** 参与过本题的执行者：尝试 / 证据 / 假设上的 agent 或「[标签]」前缀，加上交接人。
+ *  R214：题头此前只数尝试上的标签——没打标签的尝试一概不算，有 5 次尝试、2 次交接的题也显示「0 位参与者」。 */
+function participantsOf(k) {
+  const names = new Set();
+  const add = (rec, field) => { const t = (rec && rec.agent) || agentOf(rec, field); if (t) names.add(String(t)); };
+  (k?.attempts || []).forEach((a) => add(a, "action"));
+  (k?.evidence || []).forEach((e) => add(e, "claim"));
+  (k?.hypotheses || []).forEach((h) => add(h, "title"));
+  (k?._collab?.handoffs || []).forEach((h) => {
+    const t = h.agent_tag || h.agent_name;
+    if (t) names.add(String(t));
+  });
+  return names;
+}
+
+/** 顶栏动作要参数时用页内小表单，不用浏览器 prompt()（R214）：弹窗打断、预填值看不见上下文，
+ *  点过一次「阻止此页再显示对话框」之后按钮就永久没反应。 */
+function askInline(host, opts) {
+  if (!host) return;
+  host.innerHTML = `<div class="row" style="margin:10px 0 0">
+    <span class="muted" style="white-space:nowrap">${esc(opts.label)}</span>
+    <input class="mono" style="flex:1;min-width:240px" value="${esc(opts.value)}" spellcheck="false"
+      aria-label="${esc(opts.label)}">
+    <button type="button" class="small primary">${esc(opts.button)}</button>
+    <button type="button" class="small" data-cancel>取消</button>
+    ${opts.hint ? `<span class="muted" style="flex-basis:100%;font-size:12px">${esc(opts.hint)}</span>` : ""}</div>`;
+  const input = host.querySelector("input");
+  const close = () => { host.innerHTML = ""; };
+  input.focus();
+  input.select();
+  host.querySelector("[data-cancel]").onclick = close;
+  host.querySelector(".primary").onclick = async () => {
+    const v = input.value.trim();
+    if (!v) return toast("请填写路径", true);
+    close();
+    await opts.submit(v);
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); host.querySelector(".primary").click(); }
+    if (e.key === "Escape") close();
+  };
+}
+
+/** triage.json 是写给 Agent 看的：执行策略是英文短语、类别判定是一坨 JSON，页面上改成人话。 */
+function triagePolicyLabel(s) {
+  const known = { "static-only; no artifact executed or archive extracted": "仅静态分析：没有执行任何附件，也没有解压" };
+  return known[s] || s || "";
+}
+function triageClassLabel(cls) {
+  if (!cls || typeof cls !== "object") return "";
+  const why = (cls.reasons || {})[cls.primary];
+  return `${cls.primary || "?"}${cls.secondary ? `（次选 ${cls.secondary}）` : ""}`
+    + (Array.isArray(why) && why.length ? `——依据 ${why.slice(0, 3).join("；")}${why.length > 3 ? "…" : ""}` : "");
+}
+
 export async function dOverview(c, k) {
   const body = $("#detailBody");
   const files = k?._tree?.filter((f) => f.type === "file").length ?? 0;
@@ -314,7 +375,7 @@ export async function dOverview(c, k) {
   const best = cands.find((x) => x.status === "accepted")
     || cands.find((x) => x.status === "submitted")
     || cands.find((x) => x.status === "validated");
-  const parts = new Set((k?.attempts || []).map((a) => a.agent).filter(Boolean));
+  const parts = participantsOf(k);
   const claim = k?._collab?.claim;
   const claimNames = (k?._collab?.claims || []).map((x) => x.agent_tag).join("、");
   const flagStLbl = { accepted: "✅ 已接受", submitted: "📤 已提交", validated: "✓ 已验证可提交" };
@@ -326,7 +387,7 @@ export async function dOverview(c, k) {
             <div class="fb-kicker">🚩 FLAG ${flagStLbl[best.status] || best.status}</div>
             <div class="fb-value">${esc(best.value)}</div>
             <div class="fb-meta">${esc(best.id)}${(best.note || best.source)
-      ? " · " + esc(String(best.note || best.source).split(/[\\/]/).pop().slice(0, 40)) : ""}</div>
+      ? " · " + esc(sourceLabel(String(best.note || best.source).split(/[\\/]/).pop()).slice(0, 40)) : ""}</div>
           </div>
           <button class="small copy-btn" data-copy="${esc(best.value)}">复制</button>
         </div>`
@@ -341,7 +402,7 @@ export async function dOverview(c, k) {
       🤝 <b>上一棒 ${esc(k._collab.handoffs[0].agent_tag || k._collab.handoffs[0].agent_name || "?")}</b>
       <span class="muted">${esc(fmtTime(k._collab.handoffs[0].time))}</span>
       <span class="hs-text">${esc((k._collab.handoffs[0].summary || "").slice(0, 80))}${(k._collab.handoffs[0].summary || "").length > 80 ? "…" : ""}</span>
-      <span class="muted">findings ${k._collab.handoffs[0].findings ?? 0} · 共 ${k._collab.handoffs.length} 次 ▸</span>
+      <span class="muted">发现 ${k._collab.handoffs[0].findings ?? 0} 条 · 共交接 ${k._collab.handoffs.length} 次 ▸</span>
     </summary>
     <div class="hs-body">${esc(k._collab.handoffs[0].summary || "")}</div>
     ${(k._collab.handoffs.slice(1, 4)).map((h) => `<div class="hs-body muted"><b>${esc(h.agent_tag || "?")}</b> ${esc(fmtTime(h.time))}：${esc((h.summary || "").slice(0, 150))}</div>`).join("")}
@@ -369,7 +430,7 @@ export async function dOverview(c, k) {
     <div class="panel"><h3>题面</h3><p style="margin:0;white-space:pre-wrap">${esc(c.description || "（无题面描述）")}</p></div>
     <div class="cols">
       <div class="col-main">
-        <div class="panel"><h3>分诊摘要 <span class="muted">triage.json（static-only）</span></h3>
+        <div class="panel"><h3>分诊摘要 <span class="muted">只做静态分析，不执行附件</span></h3>
           <div id="ovTri" class="muted">读取中…</div></div>
       </div>
       <div class="col-side">
@@ -458,8 +519,8 @@ export async function dOverview(c, k) {
       `<div>${esc(f.path)} <span class="muted">${fmtSize(f.size)} · ${esc(f.suffix || "?")} · ` +
       `${esc(String(f.sha256 || "").slice(0, 10))}</span></div>`).join("");
     $("#ovTri").innerHTML =
-      `<p class="muted" style="margin:0 0 4px">${esc(t.execution_policy || "")} · 共 ${t.file_count ?? "?"} 项</p>` +
-      (t.classification ? `<p class="muted" style="margin:0 0 6px">类别判定：${esc(JSON.stringify(t.classification))}</p>` : "") +
+      `<p class="muted" style="margin:0 0 4px">${esc(triagePolicyLabel(t.execution_policy || ""))} · 共 ${t.file_count ?? "?"} 项</p>` +
+      (t.classification ? `<p class="muted" style="margin:0 0 6px">类别判定：${esc(triageClassLabel(t.classification))}</p>` : "") +
       `<div class="triage-files">${rows}</div>` +
       (t.warnings || []).map((w) => `<p style="color:var(--yellow);margin:6px 0 0">⚠ ${esc(w)}</p>`).join("");
   } catch (e) {
@@ -473,12 +534,11 @@ export function dHypo(c, k) {
   $("#detailBody").innerHTML = `
     <div class="panel"><h3>假设阶梯（${hyps.length}）</h3>
       ${hyps.length ? `<table><tr><th>ID</th><th>状态</th><th>假设</th><th>优先级</th><th>预期信号</th><th>预算</th></tr>
-        ${hyps.map((h) => `<tr><td class="wrap">${esc(h.id)}</td>
-          <td><span class="badge b-${esc(h.status)}">${esc(h.status)}</span></td>
+        ${hyps.map((h) => `<tr><td class="mono" style="white-space:nowrap">${esc(h.id)}</td>
+          <td><span class="badge b-${esc(h.status)}">${esc(caseStatusLabel(h.status))}</span></td>
           <td class="wrap"><b>${esc(h.title)}</b><br><span class="muted">${esc(h.rationale || "")}</span></td>
-          <td title="P(成功)×分值×时间价值÷预期分钟">${h.priority ?? ""}<button class="small" style="margin-left:4px;padding:0 5px" onclick="alert('优先级 = P(成功) × 分值 × 时间价值 ÷ 预期分钟数
-competition.py prioritize 按此公式重排解题顺序')">?</button></td><td class="wrap muted">${esc(h.expected_signal ?? h.expected ?? "")}</td>
-          <td class="muted">${h.estimated_minutes ?? h.minutes ?? ""}分</td></tr>`).join("")}
+          <td title="优先级 = 预估成功率 × 分值 × 时间价值 ÷ 预期分钟数。「比赛管理 → 运维操作 → 重算解题优先级」按它重排解题顺序">${h.priority ?? ""}</td><td class="wrap muted">${esc(h.expected_signal ?? h.expected ?? "")}</td>
+          <td class="muted">${h.estimated_minutes ?? h.minutes ?? ""} 分</td></tr>`).join("")}
         </table>` : "<p class='muted'>尚无假设。先登记 3–7 条再动手（SKILL.md 阶段 3）。</p>"}
       <details><summary class="muted">＋ 登记假设</summary>
         <form id="hypForm" class="grid">
@@ -524,7 +584,7 @@ export function dAttempt(c, k) {
           <td class="muted">${esc(fmtTime(a.time))}</td>
           <td>${ag ? `<span class="ag-chip" style="--ac2:${agentColorOf(ag)}">${esc(ag)}</span>` : "<span class='muted'>—</span>"}</td>
           <td class="wrap">${hiFlag(a.action)} <span class="muted">→ ${hiFlag(a.result)}</span></td>
-          <td><span class="badge b-${esc(a.outcome)}">${esc(a.outcome)}</span></td>
+          <td><span class="badge b-${esc(a.outcome)}">${esc(outcomeLabel(a.outcome))}</span></td>
           <td class="muted">${a.variants ? a.variants.toLocaleString() : ""}</td></tr>`; }).join("")}
         </table>` : "<p class='muted'>该筛选下暂无记录。</p>"}
       <div class="panel" style="margin:0 0 12px;padding:10px 14px">
@@ -657,7 +717,7 @@ export function dCollab(c, k) {
         </div>
         ${lastAtt.length ? `<div class="cc-atts">${lastAtt.map((a) => `
           <div class="cc-item">
-            <span class="badge b-${esc(a.outcome)}">${esc(a.outcome)}</span>
+            <span class="badge b-${esc(a.outcome)}">${esc(outcomeLabel(a.outcome))}</span>
             <span class="cc-txt">${esc((a.action || "").slice(0, 80))}</span>
             <span class="muted" style="font-size:10.5px">${esc(fmtTime(a.time).slice(11, 16))}</span>
           </div>`).join("")}</div>` : `<div class="cc-empty">暂无尝试记录</div>`}
@@ -691,7 +751,7 @@ export function dCollab(c, k) {
         <div class="tl" style="margin-top:8px">${collab.handoffs.slice(0, 5).map((h) => `
           <div class="tl-item"><span class="tl-time">${esc(fmtTime(h.time))}</span>
           <span class="tl-kind">${esc(h.agent_tag || "")}</span>
-          <span class="tl-detail">${esc((h.summary || "").slice(0, 100))}（findings ${h.findings}）</span></div>`).join("")}</div></details>` : ""}
+          <span class="tl-detail">${esc((h.summary || "").slice(0, 100))}（发现 ${h.findings} 条）</span></div>`).join("")}</div></details>` : ""}
     </div>
     ${collabView === "graph" ? mindmapHtml(c, k, lanes, tags, claimTag)
       : tags.length
@@ -746,7 +806,7 @@ export function dCollab(c, k) {
       const d = (window.__mmTips || [])[+c.dataset.tip];
       if (!d) return;
       tip.innerHTML = `<b style="color:${d.col}">${esc(d.agent || "?")}</b>
-        <span class="muted">${esc(fmtTime(d.a.time))} · ${esc(d.a.outcome)}</span>
+        <span class="muted">${esc(fmtTime(d.a.time))} · ${esc(outcomeLabel(d.a.outcome))}</span>
         <div class="mm-tip-body">${esc((d.a.action || "").slice(0, 60))}<br>
         <span class="muted">${esc((d.a.result || "").slice(0, 100))}</span></div>`;
       tip.hidden = false;
@@ -876,24 +936,24 @@ export function dEvidence(c, k) {
   const enums = S.comp.enums;
   const evs = k?.evidence || [];
   $("#detailBody").innerHTML = `
-    <div class="panel"><h3>证据 / finding（${evs.length}）</h3>
+    <div class="panel"><h3>证据 / 线索（${evs.length}）</h3>
       ${evs.length ? `<table><tr><th>时间</th><th>执行者</th><th>类型</th><th>置信</th><th>结论</th><th>来源</th></tr>
         ${evs.slice(-20).reverse().map((e) => { const eg = agentOf(e, "claim");
         return `<tr><td class="muted">${esc(fmtTime(e.time))}</td>
           <td>${eg ? `<span class="ag-chip" style="--ac2:${agentColorOf(eg)}">${esc(eg)}</span>` : "<span class='muted'>—</span>"}</td>
           <td>${e.kind === "breakthrough"
             ? '<span class="badge" style="--b-c:#bc8cff">⚡ 突破</span>'
-            : esc(e.kind || "")}</td><td>${e.confidence ?? ""}</td>
+            : esc(evidenceKindLabel(e.kind))}</td><td>${e.confidence ?? ""}</td>
           <td class="wrap">${esc(e.claim || "")}</td>
-          <td class="wrap muted">${esc(e.source || "")}</td></tr>`; }).join("")}
+          <td class="wrap muted">${esc(sourceLabel(e.source))}</td></tr>`; }).join("")}
         </table>` : "<p class='muted'>尚无证据。</p>"}
       <details><summary class="muted">＋ 登记证据</summary>
         <form id="findForm" class="grid">
           <label class="f">结论<input name="claim" required></label>
           <label class="f">来源<input name="source" required></label>
           <label class="f">置信度<input name="confidence" type="number" step="0.1" value="0.5" min="0" max="1"></label>
-          <label class="f">类型<select name="kind"><option>observation</option><option>inference</option>
-            <option>confirmation</option><option>warning</option></select></label>
+          <label class="f">类型<select name="kind">${["observation", "inference", "confirmation", "warning"].map((knd) =>
+            `<option value="${knd}">${evidenceKindLabel(knd)}</option>`).join("")}</select></label>
           <div class="full"><button class="primary">登记</button></div>
         </form></details>
     </div>`;
@@ -915,11 +975,11 @@ export function dExcluded(c, k) {
   $("#detailBody").innerHTML = `
     <div class="panel"><h3>已排除假设（${hyps.length}）</h3>
       ${hyps.length ? `<table><tr><th>ID</th><th>状态</th><th>假设</th><th>排除依据</th></tr>
-        ${hyps.map((h) => `<tr><td>${esc(h.id)}</td>
-          <td><span class="badge b-${esc(h.status)}">${esc(h.status)}</span></td>
+        ${hyps.map((h) => `<tr><td class="mono" style="white-space:nowrap">${esc(h.id)}</td>
+          <td><span class="badge b-${esc(h.status)}">${esc(caseStatusLabel(h.status))}</span></td>
           <td class="wrap"><b>${esc(h.title)}</b></td>
           <td class="wrap muted">${esc(h.rationale || "")}</td></tr>`).join("")}</table>`
-        : "<p class='muted'>暂无排除记录。rejected / parked 的假设会出现在这里，避免重复踩坑。</p>"}
+        : "<p class='muted'>暂无排除记录。已否定或已搁置的假设会出现在这里，避免重复踩坑。</p>"}
     </div>
     <div class="panel"><h3>失败 / 出错尝试（${atts.length}）</h3>
       ${atts.length ? `<table><tr><th>时间</th><th>执行者</th><th>动作 → 结果</th><th>结局</th><th>已排变体</th></tr>
@@ -927,10 +987,17 @@ export function dExcluded(c, k) {
         return `<tr><td class="muted">${esc(fmtTime(a.time))}</td>
           <td>${xg ? `<span class="ag-chip" style="--ac2:${agentColorOf(xg)}">${esc(xg)}</span>` : "—"}</td>
           <td class="wrap">${esc(a.action || "")} <span class="muted">→ ${esc(a.result || "")}</span></td>
-          <td><span class="badge b-${esc(a.outcome)}">${esc(a.outcome)}</span></td>
+          <td><span class="badge b-${esc(a.outcome)}">${esc(outcomeLabel(a.outcome))}</span></td>
           <td>${a.variants ? `<b>${a.variants.toLocaleString()}</b>` : ""}</td></tr>`; }).join("")}</table>`
         : "<p class='muted'>暂无失败尝试。</p>"}
     </div>`;
+}
+
+/** 候选的来源 / 备注：来源常是一条绝对路径（I:\…\cases\<slug>\flag.txt），此前在表格里
+ *  原样截断成半截路径；现在只留文件名，完整内容放在悬停提示里。 */
+function candOriginOf(x) {
+  const shown = sourceLabel(String(x.note || x.source || "").split(/[\\/]/).pop());
+  return shown.length > 40 ? `${shown.slice(0, 39)}…` : shown;
 }
 
 /* ---- Flag 候选（页内快审） ---- */
@@ -943,7 +1010,7 @@ export async function dCands(c, k) {
   } catch { /* 提交记录可选 */ }
   $("#detailBody").innerHTML = `
     <div class="panel"><h3>Flag 候选（${cands.length}）
-      <span class="muted">unverified → validated 后才可提交</span></h3>
+      <span class="muted">候选要先「校验通过」，之后才会出现提交按钮</span></h3>
       ${cands.length ? `<table><tr><th>ID</th><th>值</th><th>状态</th><th>来源/备注</th><th>操作</th></tr>
         ${cands.map((x) => {
           const btns = [];
@@ -951,23 +1018,21 @@ export async function dCands(c, k) {
           if (x.status === "unverified" || x.status === "validated") btns.push(`<button class="small" data-a="reject" data-id="${esc(x.id)}">✗ 驳回</button>`);
           if (x.status === "validated") btns.push(`<button class="small danger" data-a="submit" data-id="${esc(x.id)}">提交…</button>`);
           btns.push(`<button class="small copy-btn" data-copy="${esc(x.value)}">复制</button>`);
-          return `<tr><td class="wrap">${esc(x.id)}</td>
+          return `<tr><td class="mono" style="white-space:nowrap">${esc(x.id)}</td>
             <td class="wrap" style="font-family:var(--mono)">${hiFlag(x.value)}</td>
-            <td><span class="badge b-${esc(x.status)}">${esc(x.status)}</span></td>
-            <td class="wrap muted">${esc([x.source, x.note].filter(Boolean).join(" · ").slice(0, 40))}</td>
+            <td><span class="badge b-${esc(x.status)}">${esc(candLabel(x.status))}</span></td>
+            <td class="wrap muted" title="${esc([x.source, x.note].filter(Boolean).join(" · "))}">${esc(candOriginOf(x))}</td>
             <td><div class="row" style="margin:0">${btns.join("")}</div></td></tr>`;
         }).join("")}</table>
         <button id="gotoFlags" class="small" style="margin-top:8px">完整审核队列 →</button>`
         : "<p class='muted'>暂无候选——概览页或协作看板可直接登记。</p>"}
-      <div class="panel" style="margin-top:14px"><h3>提交记录（submissions） <span class="muted">${subs.length} 条</span></h3>
+      <div class="panel" style="margin-top:14px"><h3>提交记录 <span class="muted">${subs.length} 条</span></h3>
         ${subs.length ? `<table><tr><th>时间</th><th>模式</th><th>结果</th><th>来源</th></tr>
           ${subs.map((e) => `<tr>
             <td class="muted">${esc(fmtTime(e.time))}</td>
-            <td>${e.dry_run ? '<span class="badge" style="--b-c:#8b96a8">dry-run</span>'
-              : '<span class="badge" style="--b-c:#fbbf24">LIVE</span>'}</td>
-            <td>${e.outcome === "accepted"
-              ? '<span class="badge" style="--b-c:#34d399">✅ accepted</span>'
-              : `<span class="badge" style="--b-c:#f87171">${esc(e.outcome || "?")}</span>`}</td>
+            <td>${e.dry_run ? '<span class="badge" style="--b-c:#8b96a8" title="演练：只走一遍流程，没有真的提交到平台">演练</span>'
+              : '<span class="badge" style="--b-c:#fbbf24">真实提交</span>'}</td>
+            <td><span class="badge" style="--b-c:${e.outcome === "accepted" ? "#34d399" : "#f87171"}">${esc(submissionLabel(e.outcome))}</span></td>
             <td class="muted">${esc(e.source || "")}${e.note ? " · " + esc(e.note) : ""}</td>
           </tr>`).join("")}</table>`
           : "<p class='muted'>还没有提交记录（dry-run / live 都会留痕）。</p>"}

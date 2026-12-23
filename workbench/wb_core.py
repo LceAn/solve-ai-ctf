@@ -217,6 +217,26 @@ def list_competitions() -> list[dict]:
     return items
 
 
+def orphan_cases(comp_dir: Path, cfg: dict | None = None) -> list[str]:
+    """cases/ 下有 case.json、却没登记进 competition.json 的目录名（按名称排序）。
+
+    Agent 把占位词 challenge 当成 slug 建了 case、题目改名后旧目录留着……这些 case 不进
+    任何题目的统计，总览页与系统概况据此提示；competition.py sync 能把它们登记为题目。
+    与 competition.py cmd_sync 的判定保持一致：只认 cases/<slug>/case.json。
+    """
+    if not isinstance(cfg, dict):
+        return []
+    cases_dir = comp_dir / "cases"
+    if not cases_dir.is_dir():
+        return []
+    registered = {str(ch.get("slug") or "") for ch in cfg.get("challenges", []) if isinstance(ch, dict)}
+    try:
+        entries = sorted(cases_dir.iterdir(), key=lambda q: str(q).lower())
+    except OSError:
+        return []
+    return [p.name for p in entries if p.is_dir() and p.name not in registered and (p / "case.json").is_file()]
+
+
 def select_default_competition(items: list[dict], requested: str = "") -> str:
     """Choose the initial browser selection from a known competition list.
 
@@ -552,9 +572,13 @@ def competition_view(comp_dir: Path) -> dict:
     cfg = read_json(comp_dir / "competition.json", None)
     events_path = comp_dir / "events.jsonl"
     events = []
+    events_total = 0
     if events_path.exists():
         try:
             lines = events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            # events 只是末尾一段（EVENTS_TAIL）；总数单独给出，页面上的「事件 N 条」此前数的是缓存条数，
+            # 比赛一长就永远停在 300（R214）
+            events_total = sum(1 for line in lines if line.strip())
             for line in lines[-EVENTS_TAIL:]:
                 if line.strip():
                     events.append(read_json_line(line))
@@ -569,6 +593,10 @@ def competition_view(comp_dir: Path) -> dict:
             if not entry.get("description"):
                 entry["description"] = entry["case"].get("description", "")
             challenges.append(entry)
+
+    # cases/ 下有 case.json、却没登记进 competition.json 的目录：不进任何题目的统计，
+    # 页面上此前完全看不出来；总览页据此给出「登记为题目」入口（competition.py sync）。
+    orphans = orphan_cases(comp_dir, cfg)
 
     docs = []
     docs_dir = comp_dir / "docs"
@@ -593,8 +621,10 @@ def competition_view(comp_dir: Path) -> dict:
         "config": cfg,
         "challenges": challenges,
         "events": events,
+        "events_total": events_total,
         "docs_path": (cfg or {}).get("docs_path", ""), "docs": docs,
         "artifacts": artifacts,
+        "orphan_cases": orphans,
         "enums": {
             "statuses": CASE_STATUSES,
             "hypothesis_statuses": HYPOTHESIS_STATUSES,

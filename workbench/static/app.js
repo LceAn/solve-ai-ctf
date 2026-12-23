@@ -592,13 +592,30 @@ async function pollTick() {
   polling = false;
 }
 
+/* 动作完成后的提示语。R214：此前 toast 直接显示动作名（「case.hypothesis ✓」），那是内部标识符。 */
+const ACTION_LABELS = {
+  "case.status": "状态已更新", "case.triage": "分诊完成", "case.scan_flags": "flag 扫描完成",
+  "case.hypothesis": "假设已登记", "case.finding": "证据已登记", "case.attempt": "尝试已登记",
+  "case.candidate": "候选状态已更新", "case.candidate_add": "候选已登记", "case.validate": "校验完成",
+  "case.writeup": "WP 草稿已生成", "case.summary": "总结已生成", "case.init": "case 已初始化",
+  "case.set_grade": "难度已更新", "challenge.register": "题目已注册",
+  "competition.event": "事件已追加", "competition.prioritize": "优先级已重算",
+  "competition.dashboard": "看板已重新生成", "competition.report": "复盘报告已导出",
+  "competition.set_mode": "训练模式已切换", "competition.set_scoring": "评分已保存",
+  "competition.add_team": "训练小组已添加", "competition.set_docs": "文档路径已保存",
+  "competition.update_challenge": "题目已更新", "competition.remove_challenge": "题目已移除",
+  "competition.export": "交付包已导出", "competition.inbox_import": "附件已导入",
+  "competition.inbox_prepare": "inbox/ 已建好", "competition.sync": "已登记为题目",
+  "docs.write": "文档已写入", "achievement.check": "成就已检查",
+};
+
 export async function doAction(action, params, opts = {}) {
   busy(true);
   let res;
   try { res = await post(action, { dir: S.dir, ...params }); }
   finally { busy(false); }
   if (res.ok) {
-    if (!opts.quiet) toast(`${action} ✓`);
+    if (!opts.quiet) toast(`${ACTION_LABELS[action] || action + " 完成"} ✓`);
     if (!opts.noReload) { await loadCompetition(); if (S.slug) await refreshCase(); }
     renderCurrent();
     if (opts.showOutput !== false) S.result = res;

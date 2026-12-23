@@ -80,7 +80,8 @@ API_HELP = {
                             "case.candidate / case.candidate_add（手动登记 flag 候选） / case.validate / case.triage / "
                             "case.writeup / case.summary / submit.dryrun / submit.live / competition.prioritize / "
                             "competition.export / competition.set_mode / competition.set_scoring / competition.add_team / "
-                            "competition.update_challenge / competition.remove_challenge / case.set_grade / "
+                            "competition.update_challenge / competition.remove_challenge / competition.sync"
+                            "（把没登记的 case 登记为题目） / case.set_grade / "
                             "achievement.check / team.list / competition.dashboard / competition.report / "
                             "competition.event / selftest.run）",
         "POST /api/task/start": "派发求解任务 {dir, slug, agent?, cmd_template?}；demo=true 可运行内置演示 Agent（只读日志，不提交）",
@@ -100,6 +101,7 @@ API_HELP = {
         "POST /api/share/base-url": "多网卡地址切换 {url}（admin；须为本机网卡地址之一，影响展示与接入指令）",
         "GET /api/inbox/status": "半接入比赛：inbox/ 待导入附件条目（一个条目=一道题）",
         "POST /api/action competition.inbox_import": "批量导入 inbox/ 附件 → 注册题目+case+附件 sha256 入库（幂等）",
+        "POST /api/action competition.inbox_prepare": "建好 inbox/ 投料口（目录 + 说明），已存在时不改任何东西 {dir}",
         "POST /api/agent-gw/label": "agent 自改标签 {label?, note?, role?, capabilities[]}（X-Agent-Key 头）",
         "POST /api/agent-gw/join-token": "轮换/关闭入网码 {rotate?|disable?}（admin 凭证）",
         "POST /api/agent-gw/heartbeat": "agent 心跳 {status?, current_slug?, note?}（X-Agent-Key 头）",
@@ -541,9 +543,10 @@ class RoutesMixin:
                 ib = (comp / "inbox") if comp else None
                 items = []
                 if ib and ib.is_dir():
+                    # README.md 是投料口说明，不是题目（与 inbox_import、系统概况的口径一致）
                     items = [p.name for p in sorted(ib.iterdir())
                              if not p.name.startswith(".")
-                             and not p.name.endswith(".meta.json")]
+                             and not p.name.endswith(".meta.json") and p.name != "README.md"]
                 return self._json({"exists": bool(ib and ib.is_dir()),
                                    "pending": items})
             if route == "/api/export/download":
@@ -595,7 +598,14 @@ class RoutesMixin:
                     return self._error(404, "unknown competition")
                 db = _db_path_of(comp)
                 if not db.exists():
-                    return self._json({"rows": [], "mode": qs.get("mode", "individual")})
+                    # R214：还没有提交数据库时也给出训练进度——本地解出的题同样算数。
+                    # 此前这里直接返回空，解了题的比赛打开排行榜只有一句「训练进度尚未建立」。
+                    mode = qs.get("mode", "individual")
+                    if mode not in ("team", "individual"):
+                        return self._error(400, "mode must be team|individual")
+                    import leaderboard as _lb_nodb   # scripts/ 已在 sys.path
+                    return self._json({"rows": [], "mode": mode, "progress": _lb_nodb._compute_progress(
+                        None, comp.name, comp)})
                 mode = qs.get("mode", "individual")
                 if mode not in ("team", "individual"):
                     return self._error(400, "mode must be team|individual")
@@ -829,7 +839,7 @@ class RoutesMixin:
     def task_start(self):
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
         except Exception as exc:
             return self._error(400, f"bad json: {exc}", code="E_BAD_JSON")
         try:
@@ -983,7 +993,7 @@ class RoutesMixin:
     def task_stop(self):
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             return self._json(TASKS.stop(body.get("id", "")))
         except ValueError as exc:
             return self._json({"error": str(exc)}, 400)
@@ -992,7 +1002,7 @@ class RoutesMixin:
         """构建/预热比赛环境：env_builder 以子进程任务跑，输出进任务日志。"""
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             comp = resolve_competition(body.get("dir", ""))
             if not comp or not comp.is_dir():
                 raise ValueError("unknown competition")
@@ -1040,7 +1050,7 @@ class RoutesMixin:
         """对已构建镜像跑探针矩阵（工具存在性 + 版本断言），输出进任务日志。"""
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             comp = resolve_competition(body.get("dir", ""))
             if not comp or not comp.is_dir():
                 raise ValueError("unknown competition")
@@ -1059,7 +1069,7 @@ class RoutesMixin:
         """R42：保存 Docker 仓库地址（只存地址；凭证只在本机 docker login）。"""
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             reg = str(body.get("registry") or "").strip().rstrip("/")
             if reg and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:\-]*", reg):
                 raise ValueError("仓库地址格式不合法（域名[:端口][/路径]）")
@@ -1075,7 +1085,7 @@ class RoutesMixin:
         """R42：推送已构建镜像到仓库（env_builder 子进程任务）。"""
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             comp = resolve_competition(body.get("dir", ""))
             if not comp or not comp.is_dir():
                 raise ValueError("unknown competition")
@@ -1103,7 +1113,7 @@ class RoutesMixin:
         """R46-E5：手动停止题目服务（compose down -v），不必等任务结束。"""
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             comp = resolve_competition(body.get("dir", ""))
             if not comp or not comp.is_dir():
                 raise ValueError("unknown competition")
@@ -1126,7 +1136,7 @@ class RoutesMixin:
     def sandbox_save(self):
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
         except Exception as exc:
             return self._error(400, f"bad json: {exc}", code="E_BAD_JSON")
         cfg_path = _core.ROOT / "workbench-data" / "sandbox.json"
@@ -1140,7 +1150,7 @@ class RoutesMixin:
         """派发开赛自动化代理：kind=platform（对接平台写提交脚本）| fetch（自动抓题注册）。"""
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
         except Exception as exc:
             return self._error(400, f"bad json: {exc}", code="E_BAD_JSON")
         try:
@@ -1177,7 +1187,7 @@ class RoutesMixin:
     def hunter_start(self):
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
         except Exception as exc:
             return self._error(400, f"bad json: {exc}", code="E_BAD_JSON")
         try:
@@ -1205,7 +1215,7 @@ class RoutesMixin:
     def autosubmit_save(self):
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             comp = resolve_competition(body.get("dir", ""))
             if not comp or not comp.is_dir():
                 raise ValueError("unknown competition")
@@ -1319,7 +1329,7 @@ class RoutesMixin:
         if not base or not key:
             return self._error(503, "网关未配置上游（sandbox.json upstream_base + 环境变量密钥）")
         length = int(self.headers.get("Content-Length", "0") or 0)
-        body = self.rfile.read(length) if length else None
+        body = self._read_body(length) if length else None
         req = urllib.request.Request(base + rest, data=body, method=self.command)
         for h in ("Content-Type", "Accept"):
             if self.headers.get(h):
@@ -1373,7 +1383,7 @@ class RoutesMixin:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if 0 < length <= _core.MAX_BODY_BYTES:
-                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    body = json.loads(self._read_body(length).decode("utf-8"))
                     token = (body.get("token") or "").strip()
             except Exception:  # noqa: BLE001
                 pass
@@ -1397,6 +1407,16 @@ class RoutesMixin:
         if auth.lower().startswith("bearer agw_"):
             return auth[7:].strip()
         return ""
+
+    def _read_body(self, length: int) -> bytes:
+        """读请求体并记下「已读」（R214）。
+
+        发响应前的 _drain_body 靠这个标记知道请求体已经消费过；各路由原先直接 self.rfile.read(length)，
+        不留标记，_drain_body 会再等一遍。二次读取同样阻塞到超时的问题（见 _raw_body）也一并解决。
+        """
+        data = self.rfile.read(length)
+        self._raw_cache = data
+        return data
 
     def _raw_body(self) -> bytes:
         """请求体只读一次并缓存（keep-alive 连接上二次 read 会阻塞到超时）。"""
@@ -1429,45 +1449,54 @@ class RoutesMixin:
     }
     _AGENT_ACTION_DENY = {
         "submit.live", "competition.init", "competition.remove_challenge", "competition.set_docs",
-        "competition.set_mode", "competition.set_scoring", "competition.add_team", "selftest.run",
+        "competition.set_mode", "competition.set_scoring", "competition.add_team", "competition.sync",
+        "selftest.run",
     }
     _OBSERVER_POST_OK = {"/api/agent-gw/label", "/api/agent-gw/heartbeat"}
 
-    def _agent_write_denied(self, path: str):
-        """带 agent key 的写请求按角色收口：放行返回 None，否则返回拒绝响应。
+    def _agent_write_denied(self, path: str) -> bool:
+        """带 agent key 的写请求按角色收口：放行返回 False，拒绝则回应后返回 True。
 
         此前只有「X-Agent-Key 头 + case.* 动作」才校验——把同一把密钥放进
         Authorization: Bearer 就能绕过 observer 只读与认领校验；observer 也照样能调
         submit.live / competition.init / task/start 这类与解题无关的管理写接口。
+
+        返回值必须是布尔值（R214）。这里原先写的是 `return self._error(...)`，而 _error 发完
+        应答返回 None，外层「denied is not None 才结束」永远不成立：于是回完 401 / 403 之后
+        处理器继续往下分发，动作照做不误，再把第二个应答写到已经答过的连接上。客户端看到的是
+        403，真实提交、启动任务、删除题目却都执行了；测试只断言状态码，所以一直是绿的。
         """
         key = self._agent_key()
         try:
             agent = wb_gateway.authenticate(_core.ROOT, key)
         except PermissionError as exc:
-            return self._error(401, str(exc), code="E_BAD_AGENT_KEY")
+            self._error(401, str(exc), code="E_BAD_AGENT_KEY")
+            return True
         if agent is None:
-            return self._error(401, "无效或已撤销的 agent key", code="E_BAD_AGENT_KEY")
+            self._error(401, "无效或已撤销的 agent key", code="E_BAD_AGENT_KEY")
+            return True
         self._agent = agent
         if (agent.get("role") or "solver") == "observer" and path not in self._OBSERVER_POST_OK:
-            return self._error(403, "observer 角色只读（只能 label / heartbeat）",
-                               code="E_READONLY_ROLE")
+            self._error(403, "observer 角色只读（只能 label / heartbeat）", code="E_READONLY_ROLE")
+            return True
         if path in self._AGENT_POST_DENY:
-            return self._error(403, f"{path} 仅限管理员（agent key 无权）", code="E_ADMIN_ONLY")
+            self._error(403, f"{path} 仅限管理员（agent key 无权）", code="E_ADMIN_ONLY")
+            return True
         if path == "/api/action":
             try:
-                denied = self._agent_action_denied(str(self._body().get("action") or ""))
+                return self._agent_action_denied(str(self._body().get("action") or ""))
             except ValueError:
-                denied = None   # JSON 坏体留给 /api/action 分支按原样报 400
-            if denied is not None:
-                return denied
-        return None
+                return False   # JSON 坏体留给 /api/action 分支按原样报 400
+        return False
 
-    def _agent_action_denied(self, action: str):
+    def _agent_action_denied(self, action: str) -> bool:
+        """动作级的收口：拒绝则回应并返回 True，调用方必须就此结束处理。"""
         if action in self._AGENT_ACTION_DENY:
             what = "真实提交 flag 由人工在「Flag 审核」放行" if action == "submit.live" \
                 else "该动作会改动比赛结构/配置"
-            return self._error(403, f"动作 {action} 仅限管理员——{what}", code="E_ADMIN_ONLY")
-        return None
+            self._error(403, f"动作 {action} 仅限管理员——{what}", code="E_ADMIN_ONLY")
+            return True
+        return False
 
     def agent_gw_register(self):
         try:
@@ -1897,7 +1926,7 @@ class RoutesMixin:
     def agent_gw_claim(self):
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             key = self.headers.get("X-Agent-Key", "") or (
                 self.headers.get("Authorization", "")[7:].strip()
                 if self.headers.get("Authorization", "").lower().startswith("bearer agw_") else "")
@@ -1919,7 +1948,7 @@ class RoutesMixin:
     def agent_gw_handoff(self):
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             key = self.headers.get("X-Agent-Key", "") or (
                 self.headers.get("Authorization", "")[7:].strip()
                 if self.headers.get("Authorization", "").lower().startswith("bearer agw_") else "")
@@ -1945,7 +1974,7 @@ class RoutesMixin:
     def agent_gw_release(self):
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            body = json.loads(self._read_body(length).decode("utf-8")) if length else {}
             key = self.headers.get("X-Agent-Key", "") or (
                 self.headers.get("Authorization", "")[7:].strip()
                 if self.headers.get("Authorization", "").lower().startswith("bearer agw_") else "")
@@ -1991,9 +2020,8 @@ class RoutesMixin:
                                hint=f"浏览器请求 Origin 必须是本机源：{', '.join(_local_origins())}")
         # agent key 的写权限按角色收口（管理员/队员会话不受影响）
         if self._agent_key().startswith(wb_gateway.KEY_PREFIX):
-            denied = self._agent_write_denied(parsed.path)
-            if denied is not None:
-                return denied
+            if self._agent_write_denied(parsed.path):
+                return
         if parsed.path == "/api/agent-gw/register":
             return self.agent_gw_register()
         if parsed.path == "/api/agent-gw/join":
@@ -2064,10 +2092,8 @@ class RoutesMixin:
             return self._error(400, "body 必须是 JSON 对象", code="E_BAD_JSON")
         name = str(body.get("action") or "")
         # agent key 的动作级收口（submit.live / competition.init 等仅限管理员）
-        if self._agent is not None:
-            denied = self._agent_action_denied(name)
-            if denied is not None:
-                return denied
+        if self._agent is not None and self._agent_action_denied(name):
+            return
         fn = ACTIONS.get(name)
         if fn is None:
             return self._json({"ok": False, "code": "E_UNKNOWN_ACTION",

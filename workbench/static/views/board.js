@@ -1,8 +1,8 @@
 /* Competition overview: summary, composable filters and keyboard-accessible cards. */
 import { S } from "../state.js";
 import { $, esc, toast } from "../ui.js";
-import { api, apiFetch, authHeaders } from "../api.js";
-import { adoptCompetition, loadCase, openNewCompModal, setTab } from "../app.js";
+import { api, apiFetch, authHeaders, post } from "../api.js";
+import { adoptCompetition, loadCase, loadCompetition, openNewCompModal, setTab } from "../app.js";
 import { categoryOf, categoriesOf, challengeStatus, isDone, boardSummary, filterChallenges } from "./board-model.js";
 
 export const CAT_COLORS = { crypto: "#8b79c9", pwn: "#d86e7b", web: "#c48740", reverse: "#b79c48",
@@ -159,6 +159,17 @@ function renderCards() {
   }
 }
 
+/* cases/ 下有 case.json、却没登记进 competition.json 的目录：不进任何题目的统计，
+ * 此前在页面上完全看不出来（2026-12 实际出过：Agent 把占位词 challenge 当成 slug 建了 case）。 */
+function orphanNoticeHtml(orphans) {
+  if (!orphans.length) return "";
+  return `<div class="board-notice" role="status"><span aria-hidden="true">⚠️</span>
+    <span>有 <b>${orphans.length}</b> 个 case 没有登记为题目，不计入上面的统计：
+      <span class="mono">${orphans.map(esc).join("、")}</span></span>
+    <button type="button" class="small" id="boardSync"
+      title="把它们登记为题目。如果只是废弃的目录，直接删掉 比赛/${esc(S.dir || "")}/cases/ 下的对应目录即可">登记为题目</button></div>`;
+}
+
 /* 空态：未初始化的目录给出三种开局方式，而不是一句「已就绪」把人晾在那里 */
 function emptyStateHtml(hasChallenges) {
   if (hasChallenges) {
@@ -218,7 +229,19 @@ export async function renderBoard() {
     <button class="summary-metric blocked-metric" type="button" id="boardBlocked" aria-label="筛选已阻塞的 ${stats.blocked} 道题"><span class="metric-label">需要关注 <span aria-hidden="true">↗</span></span>
       <span class="metric-value ${stats.blocked ? "has-blocked" : ""}">${stats.blocked}<small>题</small></span><span class="metric-note">已阻塞 · 点击查看</span></button>
     <div class="summary-metric"><span class="metric-label">已解题目分值</span><div class="metric-value">${stats.solvedPoints}<small>/ ${stats.points}</small></div><span class="metric-note">按本地题目状态统计</span></div>
-    </div><div class="overview-meta"><span>附件 <b>${artifacts}</b></span><span>文档 / WP <b>${docs}</b></span><span>首清 <b id="statFC">—</b></span><span class="last-activity">最近活动 · ${lastActivity()}</span></div>`;
+    </div><div class="overview-meta"><span>附件 <b>${artifacts}</b></span><span>文档 / WP <b>${docs}</b></span><span>首清 <b id="statFC">—</b></span><span class="last-activity">最近活动 · ${lastActivity()}</span></div>
+    ${orphanNoticeHtml(S.comp.orphan_cases || [])}`;
+  const syncBtn = $("#boardSync");
+  if (syncBtn) syncBtn.onclick = async () => {
+    syncBtn.disabled = true; syncBtn.textContent = "登记中…";
+    let r;
+    try { r = await post("competition.sync", { dir: S.dir }); }
+    catch (e) { r = { ok: false, error: String(e) }; }
+    if (r.ok) {
+      toast(`已把 ${r.registered ?? 0} 个 case 登记为题目 ✓`);
+      await loadCompetition(); renderBoard();
+    } else { toast(r.error || "登记失败", true); syncBtn.disabled = false; syncBtn.textContent = "登记为题目"; }
+  };
   $("#boardBlocked").onclick = () => {
     S.boardQuery = ""; S.boardCategory = "all"; S.boardStatus = "blocked";
     localStorage.removeItem("wb.boardQuery"); localStorage.removeItem("wb.boardCategory"); localStorage.setItem("wb.boardStatus", "blocked");

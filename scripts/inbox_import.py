@@ -147,8 +147,10 @@ def main() -> int:
                          ensure_ascii=False))
         return 0
 
+    # 顶层的 README.md 是投料口说明，不是题目（目录题里的 README.md 仍作为题面读取）
     entries = sorted(p for p in inbox.iterdir()
-                     if not p.name.startswith(".") and not p.name.endswith(".meta.json"))
+                     if not p.name.startswith(".") and not p.name.endswith(".meta.json")
+                     and p.name != "README.md")
     imported, skipped, failed = [], [], []
     for entry in entries:
         if args.dry_run:

@@ -12,6 +12,8 @@ const KIND_LABEL = {
   flag_scan: "扫描 flag", artifact_added: "新附件", docs_written: "写文档",
   docs_path_set: "设置文档目录", mode_changed: "切换模式", scoring_updated: "调整计分",
   team_added: "新增队伍", achievement_unlocked: "解锁成就", handoff: "交接",
+  // 「运维操作 → 追加比赛事件」写入的类型
+  manual_note: "手动备注", manual_milestone: "手动里程碑", manual_blocker: "手动阻塞", manual_decision: "手动决策",
 };
 
 const STATUS_LABEL = {
@@ -50,6 +52,28 @@ export function outcomeLabel(s) {
   return OUTCOME_LABEL[s] || s || "";
 }
 
+const EVIDENCE_LABEL = { observation: "观察", inference: "推断", confirmation: "确认",
+  warning: "警告", breakthrough: "⚡ 突破" };
+const SUBMISSION_LABEL = { accepted: "✅ 已接受", submitted: "已提交", rejected: "❌ 被拒绝",
+  unknown: "结果未知", error: "出错", retryable: "可重试", dry_run: "演练" };
+/** 候选 / 证据的来源字段是自由文本，只有这个默认值是程序写进去的英文。 */
+const SOURCE_LABEL = { manual: "手动登记" };
+
+/** 证据类型（证据页签的类型列与登记表单）。 */
+export function evidenceKindLabel(s) {
+  return EVIDENCE_LABEL[s] || s || "";
+}
+
+/** 平台提交结果（submitter.py 写入 submissions.jsonl 的 outcome）。 */
+export function submissionLabel(s) {
+  return SUBMISSION_LABEL[s] || s || "?";
+}
+
+export function sourceLabel(s) {
+  const v = String(s || "");
+  return SOURCE_LABEL[v] || v;
+}
+
 function who(d) {
   return d.agent ? `[${d.agent}] ` : "";
 }
@@ -65,6 +89,8 @@ export function evDetail(e) {
   if (typeof e.detail === "string") return e.detail;   // 老事件 / handoff 的 detail 是纯文本
   switch (e.kind) {
     case "status_changed": {
+      // 题目摘要里的 last_event 只带事件名不带详情（详情里可能有 flag）：只返回事件名，别算出「保持 ？」
+      if (d.old === undefined && d.new === undefined) return "";
       const from = caseStatusLabel(d.old), to = caseStatusLabel(d.new);
       return `${from === to ? `保持 ${to}` : `${from} → ${to}`}${d.reason ? "（" + d.reason + "）" : ""}`;
     }
@@ -75,6 +101,7 @@ export function evDetail(e) {
     case "evidence_added": return d.evidence_id || "";
     case "candidate_added": return d.candidate_id || "";
     case "candidate_status_changed": {
+      if (d.old === undefined && d.new === undefined) return d.candidate_id || "";
       const from = candLabel(d.old), to = candLabel(d.new);
       return `${d.candidate_id || ""}：${from === to ? "保持 " + to : from + " → " + to}`;
     }
@@ -87,6 +114,8 @@ export function evDetail(e) {
     case "handoff": return d.summary ? String(d.summary).slice(0, 120) : "";
     case "artifact_added": return [d.name, d.artifact_id].filter(Boolean).join(" · ");
     case "docs_written": return d.path || d.name || "";
+    case "manual_note": case "manual_milestone": case "manual_blocker": case "manual_decision":
+      return d.text || "";   // 工作台写入时把纯文本包成 {text}
     case "team_added": return d.name || d.team_id || "";
     case "achievement_unlocked": return d.name || d.id || "";
     default: return typeof e.detail === "string" ? e.detail : "";

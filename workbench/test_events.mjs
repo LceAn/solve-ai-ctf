@@ -7,7 +7,8 @@
 import assert from "node:assert";
 import { test } from "node:test";
 
-import { agentStatusLabel, candLabel, caseStatusLabel, evDetail, evKindLabel, evLabel, outcomeLabel } from "./static/events.js";
+import { agentStatusLabel, candLabel, caseStatusLabel, evDetail, evKindLabel, evLabel, outcomeLabel,
+  evidenceKindLabel, submissionLabel, sourceLabel } from "./static/events.js";
 
 test("every event kind the backend writes has a Chinese short name", () => {
   // 取自 case_manager.py / competition.py / achievements.py 实际写入的 kind
@@ -66,4 +67,35 @@ test("status / candidate / outcome / agent vocabularies", () => {
   assert.equal(agentStatusLabel("offline"), "离线");
   assert.equal(agentStatusLabel("working"), "解题中");
   assert.equal(agentStatusLabel("who-knows"), "who-knows");
+});
+
+/* R214：题目工作区五个子页签、Flag 审核页、排行榜此前都直接显示内部标识符 */
+test("R214 evidence kinds, submission outcomes and the default source are translated", () => {
+  assert.equal(evidenceKindLabel("observation"), "观察");
+  assert.equal(evidenceKindLabel("breakthrough"), "⚡ 突破");
+  assert.equal(evidenceKindLabel("whatever"), "whatever");
+  assert.equal(evidenceKindLabel(undefined), "");
+  assert.equal(submissionLabel("accepted"), "✅ 已接受");
+  assert.equal(submissionLabel("rejected"), "❌ 被拒绝");
+  assert.equal(submissionLabel("unknown"), "结果未知");
+  assert.equal(submissionLabel(""), "?");
+  assert.equal(sourceLabel("manual"), "手动登记");
+  assert.equal(sourceLabel("flag.txt"), "flag.txt");
+});
+
+test("R214 events without a detail payload show only the event name (pipeline cards said 保持 ?)", () => {
+  // 题目摘要的 last_event 只带 kind + time
+  assert.equal(evLabel({ kind: "status_changed", time: "2026-11-10T02:29:40Z" }), "状态变更");
+  assert.equal(evDetail({ kind: "candidate_status_changed", detail: {} }), "");
+  assert.equal(evDetail({ kind: "candidate_status_changed", detail: { candidate_id: "C0001" } }), "C0001");
+  assert.equal(evDetail({ kind: "hypothesis_added" }), "");
+  assert.ok(!evLabel({ kind: "status_changed", time: "x" }).includes("?"));
+});
+
+test("R214 events appended from the ops page are named and show their text", () => {
+  for (const k of ["manual_note", "manual_milestone", "manual_blocker", "manual_decision"]) {
+    assert.ok(/[\u4e00-\u9fff]/.test(evKindLabel(k)) && !evKindLabel(k).includes("_"), k);
+  }
+  assert.equal(evLabel({ kind: "manual_note", detail: { text: "平台开赛延后一小时" } }),
+    "手动备注 平台开赛延后一小时");
 });

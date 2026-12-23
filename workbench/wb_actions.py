@@ -129,6 +129,21 @@ def act_competition_init(params: dict) -> dict:
     return result
 
 
+@action("competition.sync")
+def act_competition_sync(params: dict) -> dict:
+    """R214：把 cases/ 下没登记的 case 登记为题目（competition.py sync）。
+
+    总览页看到「有 N 个 case 没登记为题目」时点一下即可；没初始化的比赛没有题目表可登记。
+    """
+    comp = comp_dir_of(params)
+    if not (comp / "competition.json").is_file():
+        raise ValueError("这场比赛还没有初始化，先在「比赛管理」新建或纳入已有目录")
+    result = run_script([_core.SCRIPTS_DIR / "competition.py", "sync", comp])
+    if result.get("exit") == 0:
+        result["registered"] = str(result.get("stdout") or "").count("registered orphan case:")
+    return result
+
+
 @action("competition.set_docs")
 def act_competition_set_docs(params: dict) -> dict:
     """R43-F2：设置比赛本地文档路径（外部目录只读浏览）。"""
@@ -303,6 +318,38 @@ def act_inbox_import(params: dict) -> dict:
         except Exception:  # noqa: BLE001
             pass
     return out
+
+
+INBOX_README = """# inbox/ —— 附件投料口
+
+把拿到的附件放在这一层，**一个条目 = 一道题**：
+
+    BabyBlog.zip            # 文件名即题名
+    EzCalc/                 # 目录也行：内含多个附件，可放 README.md 作题面
+    EzCalc.meta.json        # 可选：{"category": "pwn", "points": 300, "description": "…"}
+
+放好后回到工作台「比赛管理 → 注册题目」，点「导入」。
+导入成功的原件会挪进 .done/ 留档，不会删除。
+"""
+
+
+@action("competition.inbox_prepare")
+def act_inbox_prepare(params: dict) -> dict:
+    """R214：建好 inbox/ 投料口。此前页面只写着「先建目录再放附件」，得自己去文件管理器里建。
+
+    只建目录和一份说明（README.md 不会被当成题目导入）；目录已存在时什么都不改。
+    """
+    inbox = comp_dir_of(params) / "inbox"
+    created = not inbox.is_dir()
+    try:
+        inbox.mkdir(exist_ok=True)
+        readme = inbox / "README.md"
+        if not readme.exists():
+            readme.write_text(INBOX_README, encoding="utf-8")
+    except OSError as exc:
+        return {"exit": 1, "stdout": "", "stderr": f"{type(exc).__name__}: {exc}"}
+    return {"exit": 0, "stdout": "inbox/ created" if created else "inbox/ exists", "stderr": "",
+            "created": created}
 
 
 @action("competition.report")
