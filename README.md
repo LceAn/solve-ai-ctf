@@ -1,284 +1,230 @@
 # Solve-AI-CTF
 
-![CI](https://github.com/LceAn/solve-ai-ctf/actions/workflows/ci.yml/badge.svg)
-![Release](https://img.shields.io/github/v/release/LceAn/solve-ai-ctf?include_prereleases&color=blue)
-![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
-![Dependencies](https://img.shields.io/badge/dependencies-zero%20pip-brightgreen)
-![License](https://img.shields.io/badge/license-MIT-green)
+[![CI](https://github.com/LceAn/solve-ai-ctf/actions/workflows/ci.yml/badge.svg)](https://github.com/LceAn/solve-ai-ctf/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](#quick-start)
+[![Dependencies: zero pip](https://img.shields.io/badge/dependencies-zero%20pip-brightgreen.svg)](#quick-start)
 
-AI 驱动的 CTF 解题工作台：**分诊 → 假设 → 有界执行 → 验证 → 提交 → 复盘** 全流程留痕。
-本地 Web 控制台 + Docker 沙箱执行 + Flag 自动识别与抢一血式自动提交 + 多 Agent 协作接口，
-纯 Python 标准库实现，零 pip 依赖，可离线运行。
+English · [简体中文](README.zh-CN.md)
 
-> 仅用于**已授权**的 CTF 比赛、靶场与安全研究。请勿用于未授权目标。
+An AI-driven CTF workbench that keeps a complete, auditable record of every solve: **triage, hypothesis, bounded execution, verification, submission, and post-mortem**. It combines a local web console, Docker-sandboxed execution, flag detection with optional first-blood auto-submission, and a collaboration API for multiple AI agents. It is implemented with the Python standard library only: no pip dependencies, no frontend build step, and it runs offline.
 
-![AI 协作看板](docs/images/ai-board.png)
+> Intended for **authorized** CTF competitions, labs, and security research only. Do not use it against targets you do not own or have permission to test.
 
-## ✨ 特性
+![AI collaboration board](docs/images/ai-board.png)
 
-- **确定性工具链**（纯标准库，零 pip 依赖，可离线）：比赛/题目/case 状态机、附件静态分诊、
-  flag 扫描校验、提交器（平台适配器 + 限速 + 去重）
-- **本地 Web 工作台**（`workbench/`，原生 ES module + vendored petite-vue，无构建）：
-  题目看板、方向导航、假设阶梯/尝试/证据工作区、Flag 审核流水线、文件浏览、文档/WP
-- **AI 协作看板**：多 Agent 泳道时间线（题目事件 + 求解任务同轴）、Agent 态势卡
-  （运行/完成/失败计数、覆盖题数）、协作快照一键把当前态势转 Markdown 发给其他 AI
-- **SSE 实时事件总线**：看板/总览在题目新增、状态变更、尝试与候选登记时即时刷新，免轮询
-- **开赛自动化代理**：自动对接平台（`adapter: ctfd/buuctf` + 探测写提交配置）、自动抓题批量注册 +
-  附件自动下载进 case artifacts（sha256 登记）、平台已解状态对账、Flag 猎手（自主扫描校验 →
-  按置信分层抢一血式自动提交）
-- **Docker 沙箱执行**：按题目类别自动选镜像（misc/crypto/pwn/web/reverse/forensics/ai 七类题型层），
-  `--cap-drop ALL` + 资源三限 + 默认断网 + 超时看门狗强停 + 并发上限保护；WSL docker 自动回退
-- **比赛级环境**：四层镜像矩阵（底座/题型/比赛/题目），声明式 env spec 定制 glibc、服务栈、比赛工具；
-  web 题可拉起 compose 本地复现（服务与求解任务同生共死）
-- **模型网关**：容器内 AI 求解器经一次性任务令牌调用上游模型，真实 API key 不下容器，按任务记账
-- **复盘沉淀**：`competition.report` 导出 Markdown 复盘报告（真实 flag 自动脱敏）；时间线事件流
-  按当前过滤导出 Markdown；知识库命中率统计反哺补洞
-- **多 Agent 协作**：局域网/Tailscale 共享（`--host 0.0.0.0 --token`），`GET /api/help` 即完整协作 API
-- **知识库**：24 份 references——4 份题型 Playbook + 分诊路由/案例语料/评测 + 15 份专项弹药库；
-  中文检索优化（CJK 滑窗子词，命中率 100%）+ 命中词高亮 + `KB_EXTERNAL_DIR` 运行时接入外部库
+## Features
 
-## 📸 界面预览
+- **Deterministic toolchain (standard library only, offline)** — competition / challenge / case state machine, static artifact triage, flag scanning and validation, and a submitter with platform adapters, sliding-window rate limiting, and hash-based deduplication.
+- **Local web workbench** (`workbench/`, native ES modules + vendored petite-vue, no build step) — challenge board, flow view, hypothesis / attempt / evidence workspace, flag review queue, task runner with live logs, file browser, docs and writeup pages.
+- **Collaboration board and live events** — multi-agent swimlane timeline (challenge events and solver tasks on one axis), agent status cards, one-click Markdown collaboration snapshot, and an SSE event bus so pages refresh as challenges, attempts, and candidates change.
+- **Competition automation agents** — platform onboarding (`adapter: ctfd` or `buuctf`, probes endpoints and writes the submission config), bulk challenge registration with attachment download and sha256 records, reconciliation with platform solve status, and a flag hunter that scans, validates, and auto-submits by confidence tier.
+- **Docker sandbox execution** — the image is chosen by category (misc / crypto / pwn / web / reverse / forensics / ai); `--cap-drop ALL`, `no-new-privileges`, memory / CPU / PID limits, no network by default, a timeout watchdog, and a concurrency cap.
+- **Competition-level environments and model gateway** — a four-layer image matrix (base / category / competition / challenge) with declarative env specs for custom glibc, service stacks, and competition tooling; the in-container solver reaches the upstream model through a one-time task token, so the real API key never enters the container.
+- **Multi-agent collaboration** — LAN / Tailscale sharing (`--host 0.0.0.0 --token`, or `--lan`), self-service join with join codes, per-agent keys, and a claim / handoff protocol; `GET /api/help` is the full collaboration API reference.
+- **Knowledge base and post-mortem** — 24 Markdown documents in `references/` (4 category playbooks, triage routing, case corpus, evaluation governance, and topic references), CJK-aware search with hit highlighting, optional external knowledge bases via `KB_EXTERNAL_DIR`, Markdown reports with real flags redacted, and timeline export.
 
-| 比赛总览 | 题目工作区 |
+## Screenshots
+
+| Competition overview | Challenge workspace |
 |---|---|
-| ![比赛总览](docs/images/overview.png) | ![题目工作区](docs/images/board.png) |
+| ![Competition overview](docs/images/overview.png) | ![Challenge workspace](docs/images/board.png) |
 
-| 运行任务（实时日志） | 知识库检索（命中高亮） |
+| Running tasks (live log) | Knowledge base search (hit highlighting) |
 |---|---|
-| ![运行任务](docs/images/tasks.png) | ![知识库](docs/images/kb.png) |
+| ![Running tasks](docs/images/tasks.png) | ![Knowledge base](docs/images/kb.png) |
 
-| 事件时间线 | |
+| Event timeline | |
 |---|---|
-| ![时间线](docs/images/timeline.png) | *还有 Flag 审核 / 排行榜 / 环境 / 系统概况 / 成就 / 文档等 15+ 页面，启动后逐页探索。* |
+| ![Event timeline](docs/images/timeline.png) | Flag review, leaderboard, environments, system health, achievements, and docs pages are also included. |
 
-## 🚀 快速开始
+## Quick Start
 
-零依赖（Python ≥ 3.11，纯标准库），克隆即用：
+Requirements: Python 3.11 or newer. There is nothing to install; Docker is optional and only needed for sandboxed execution.
 
 ```bash
 git clone https://github.com/LceAn/solve-ai-ctf.git
 cd solve-ai-ctf
 
-# 一键启动本地工作台（浏览器打开 http://127.0.0.1:8787，默认加载 demo-env 演示比赛）
+# Start the local workbench and open http://127.0.0.1:8787 in the browser
 python 启动工作台.py
 
-# 常用启动参数（全部透传）：
-python 启动工作台.py --competition "比赛/xxx"      # 指定比赛目录
+# Common options (all are passed through to workbench/server.py):
+python 启动工作台.py --competition "比赛/xxx"      # select a competition directory
 python 启动工作台.py --agent-cmd "python -u {solver_dir}/your_solver.py {prompt_file}"
-python 启动工作台.py --host 0.0.0.0 --token <TOKEN>  # 局域网/Tailscale 共享
-python 启动工作台.py --lan                           # 共享 + 常驻令牌 + 其他 AI 自助入网
+python 启动工作台.py --host 0.0.0.0 --token <TOKEN>  # share on LAN / Tailscale
+python 启动工作台.py --lan                           # sharing + persistent token + self-service AI join
 
-# 首次体验任务链路：运行任务页 → 「运行演示 Agent」（无需 --agent-cmd）
+# First run without a real solver: Tasks page -> "Run demo agent"
 ```
 
-### 开赛三步
+On Windows, `启动工作台.bat` (local) and `启动工作台-共享.bat` (`--lan`) are double-click launchers. On a fresh checkout the competition list under `比赛/` is empty; the server selects the first initialized competition once one exists.
+
+### Launcher options
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--competition <name>` | first initialized competition | Competition directory under `比赛/` to select on startup |
+| `--host <addr>` | `127.0.0.1` | Bind address; use `0.0.0.0` for LAN / Tailscale sharing |
+| `--port <n>` | `8787` | HTTP port |
+| `--token <token>` | `WB_TOKEN` env | Require token auth; read-only endpoints stay open, writes need an admin session |
+| `--lan` (alias `--share`) | off | Bind `0.0.0.0`, create a persistent token in `workbench-data/lan-token.txt`, and enable self-service AI join |
+| `--agent-cmd <template>` | `WB_AGENT_CMD` env | Solver command template; placeholders `{prompt_file}`, `{case_dir}`, `{solver_dir}` |
+| `--no-local-admin` | off | Disable passwordless admin login from the server machine (loopback) |
+| `--allow-insecure` | off | Explicitly allow a non-loopback bind without a token (dangerous) |
+| `--verbose` | off | Print request logs to stderr (tokens are redacted) |
+| `--open` | off (on in `启动工作台.py`) | Open the browser after startup |
+
+## Usage
+
+### Three steps to start a contest
 
 ```bash
-# ① 对接平台（CTFd 系开箱即用；探测并写入提交配置）
+# 1. Onboard the platform (CTFd-style platforms work out of the box; probes endpoints and writes the submission config)
 python workbench/platform_agent.py 比赛/xxx
 
-# ② 自动抓题批量注册（附件自动下载 + sha256 登记）
+# 2. Fetch challenges and register them in bulk (attachments are downloaded and registered with sha256)
 python workbench/fetch_challs.py 比赛/xxx
 
-# ③ 工作台页面派发求解任务（可勾选 Docker 沙箱 / 模型网关）
+# 3. Dispatch solver tasks from the workbench page (Docker sandbox / model gateway are optional)
 
-# Flag 猎手：自动扫描全部 case → 校验 → 按置信分层自动提交抢一血
-# 注意：自动提交默认开启（dry-run 通过即 --live，每轮上限 3）——只想校验不提交加 --no-autosubmit
+# Flag hunter: scans every case, validates candidates, and auto-submits by confidence tier
+# Note: auto-submission is ON by default (dry-run first, then --live, at most 3 per round).
+# To validate without submitting, pass --no-autosubmit.
 python workbench/flag_hunter.py 比赛/xxx
 python workbench/flag_hunter.py 比赛/xxx --no-autosubmit
 ```
 
-平台令牌只放环境变量（如 `CTF_TOKEN`），绝不写入文件。
+Platform tokens belong in environment variables only (for example `CTF_TOKEN`); they are never written to files.
 
-<details>
-<summary><b>按文件夹建赛（不碰命令行：建目录 → 丢附件 → 页面点一下）</b></summary>
+### Building a competition from folders
 
-在文件管理器里按这个结构建好目录，把题目附件丢进各自的题目文件夹：
+Create the directory layout below in a file manager and drop challenge attachments into their folders. The workbench detects it without a refresh and shows an "import as competition" banner.
 
-```
+```text
 比赛/
-└─ 261116 练习赛/        ← 一级 = 比赛
-   ├─ crypto/            ← 二级 = 分类（中英文都认：crypto / 密码、reverse / 逆向、
-   │  └─ RSA小白题/      ←   misc / 杂项、forensics / 取证、web、pwn、ai）
-   │     ├─ task.py      # 附件
-   │     └─ 题面.md      # README.md / 题面.md 自动作为题面
+└─ 261116 practice/        <- level 1: competition
+   ├─ crypto/              <- level 2: category (English or Chinese names: crypto / 密码,
+   │  └─ RSA-intro/        <-   reverse / 逆向, misc / 杂项, forensics / 取证, web, pwn, ai)
+   │     ├─ task.py        # attachment
+   │     └─ 题面.md        # README.md / 题面.md is used as the challenge description
    └─ web/
-      └─ SQL注入题/      ← 三级 = 题目（题名可用中文）
+      └─ sql-injection/    <- level 3: challenge (Chinese titles are allowed)
 ```
 
-工作台页面开着就行：放好后不用刷新，回到页面或十几秒内顶部自动出现「导入为比赛」横幅，
-点一下完成 注册题目 → 建 case → 附件 sha256 入库。原文件保持原位；重复导入只导新题，
-已建好的比赛里新增题目文件夹同样会提示「导入新增题目」。题名会自动转成 ASCII slug
-（`RSA小白题 → rsa_f99f3d`），容器环境靠它命名。
+Importing registers the challenge, creates a case, and records attachment sha256 hashes; original files stay in place, and re-importing only adds new challenges. Challenge titles are converted to ASCII slugs for container naming.
 
-</details>
+### Partial onboarding (no platform credentials)
 
-<details>
-<summary><b>BUUCTF（buuoj.cn）开箱即用</b></summary>
+If you only have attachments (teammates downloaded them, offline review, or a challenge archive), put one entry per challenge under `比赛/<name>/inbox/`: a zip file is named after the challenge, a directory can hold several attachments, and an optional `<name>.meta.json` overrides `category`, `points`, and `description`. Then use **Competition management -> Register challenge -> Import attachments as challenges**. The inbox is idempotent, and processed originals are archived under `inbox/.done/`.
+
+### BUUCTF preset
 
 ```bash
-export CTF_CREDENTIALS_JSON='{"username": "你的账号", "password": "你的密码"}'
+export CTF_CREDENTIALS_JSON='{"username": "<account>", "password": "<password>"}'
 python 启动工作台.py
-# 比赛管理 → 开赛自动化 → 「套用预设并自动对接」→「派发抓题代理」
+# Competition management -> automation -> apply preset and onboard -> dispatch the fetch agent
 ```
 
-预设含表单登录（nonce CSRF）与会话拉题，全站 1900+ 题可自动注册。
+The preset handles form login (nonce CSRF) and session-based challenge listing.
 
-</details>
-
-<details>
-<summary><b>半接入比赛（平台登录不在你手里，只有附件）</b></summary>
-
-队友下好附件、离线复盘赛、只拿到题目压缩包——不需要任何平台凭证：
-
-```
-比赛/<name>/inbox/            ← 投料口：顶层一个条目 = 一道题
-├── BabyBlog.zip              # 文件名即题名
-├── EzCalc/                   # 目录题：可放多份附件
-│   ├── README.md             # 前 500 字自动作为题面
-│   └── calc.py
-└── EzCalc.meta.json          # 可选覆盖 {"category":"web","points":200,"description":"…"}
-```
-
-放好后：**比赛管理 → 注册题目 → 「📥 导入 N 个附件为题目」** 一键完成
-注册题目 → 建 case → 附件 sha256 入库（幂等，重跑只导新题；原件归档 `inbox/.done/` 不删）。
-`inbox/` 不用自己建：那一页发现它不存在时会直接给「📁 创建 inbox/」按钮；顶层的 `README.md` 是投料口说明，
-不会被当成题目导入。
-分类按扩展名保守猜测（.pcap→forensics、.apk→reverse…，猜不中 misc，meta.json 可覆盖）。
-
-之后照常走解题流程；flag 不交平台：候选 validate 即本地确认，交付用「打包交付」导出脱敏 zip。
-
-</details>
-
-### Docker 沙箱
+### Docker sandbox
 
 ```bash
 cd workbench/docker
 docker build -f base/Dockerfile -t ctfbox-base:0.1.0 .
 docker build -f misc/Dockerfile -t ctfbox-misc:0.1.0 .
-# 其余题型层按需构建，见 docker/README.md
+# Build the other category layers as needed; see workbench/docker/README.md
 ```
 
-比赛/题目级环境（推荐）：`competition.py init` 创建 `env/` 骨架，声明式 spec 后
-`env_builder.py preheat / build / verify / status` 一键管理；派发时按
-「case env.image → 题目层 → 比赛层 → 题型层」自动选镜像。字段说明见
-[workbench/docker/COMPETITION_ENV_DESIGN.md](workbench/docker/COMPETITION_ENV_DESIGN.md)。
+Competition and challenge level environments are recommended: `python scripts/competition.py init` creates the `env/` skeleton, then `python workbench/env_builder.py preheat|build|verify|status <comp_dir>` manages them. When a task is dispatched, the image is selected in the order case env image, challenge layer, competition layer, category layer. See [workbench/docker/COMPETITION_ENV_DESIGN.md](workbench/docker/COMPETITION_ENV_DESIGN.md) for the spec fields.
 
-## 🤖 多 Agent 协作
+### Multi-agent collaboration
 
-**Agent 网关**（`/api/agent-gw/*`）提供完整的身份与协调层。
-让同网段的其他 AI 一起打同一场比赛，用共享模式启动即可：
+The agent gateway (`/api/agent-gw/*`) provides identity and coordination. Start in shared mode:
 
 ```bash
-# 双击 启动工作台-共享.bat（等价于下面的命令）
 python 启动工作台.py --lan
-# 启动横幅会打印：局域网地址 / 入网码 wbj_… / 管理员令牌
-# 在这台机器上打开浏览器 = 自动管理员；其他设备在「AI 看板 → 接入」里粘贴一次令牌
+# The startup banner prints the LAN address, the join code (wbj_...), and the admin token.
+# Opening the browser on the server machine logs in as admin; other devices paste the token once under AI board -> Connect.
 ```
+
+- Other agents join with the join code only (no admin token needed) and receive an `AI1`, `AI2`, ... id plus an `agw_` key: `POST /api/agent-gw/join` with an `X-Join-Token` header.
+- Agents label themselves with `POST /api/agent-gw/label`, ask for work with `GET /api/agent-gw/dispatch?dir=<competition>`, report liveness with `POST /api/agent-gw/heartbeat`, and hand off with `POST /api/agent-gw/handoff` (which releases the claim and injects the brief into the next solver's prompt).
+- Two credentials are kept separate: the admin token (register / revoke / view the join code) and the join code (join only), which can be rotated without affecting agents that already joined.
+- Each agent has its own hashed key that can be revoked individually; roles are `solver` or `observer`.
+- Claims prevent duplicate work, and writing to another agent's claimed challenge returns 403.
+- `GET /api/help` returns the complete collaboration API; [SKILL.md](SKILL.md) is the behavior contract for solver agents.
+
+### Knowledge base
+
+`references/` ships 24 Markdown documents. `scripts/kb_search.py` offers two search modes:
 
 ```bash
-# ① 其他 AI 自助入网：只需入网码，不需要你的管理员令牌 → 拿到 AI1/AI2… 编号和 agw_ 密钥
-curl -X POST http://192.168.1.20:8787/api/agent-gw/join \
-  -H "X-Join-Token: wbj_…" -H "Content-Type: application/json" \
-  -d '{"name": "claude-main", "label": "主攻 Web", "capabilities": ["web", "crypto"]}'
-
-# ② 给自己打标签（展示名 / 当前思路 / 能力，随时可改）
-curl -X POST …/api/agent-gw/label -H "X-Agent-Key: agw_…" \
-  -d '{"label": "主攻 Web", "note": "先看路由再看源码"}'
-
-# ③ AI 问"我该干哪题"——按优先级自动选题+认领，返回内联完整 prompt
-curl "http://192.168.1.20:8787/api/agent-gw/dispatch?dir=比赛名" -H "X-Agent-Key: agw_…"
-
-# ④ 周期心跳、弃坑交接（交接自动释放认领，简报注入下一个接手者）
-curl -X POST …/api/agent-gw/heartbeat -H "X-Agent-Key: agw_…" -d '{"status": "working", "current_slug": "web-blog"}'
-curl -X POST …/api/agent-gw/handoff   -H "X-Agent-Key: agw_…"   -d '{"slug": "web-blog", "summary": "已试方向…", "findings": ["关键发现"]}'
+python scripts/kb_search.py search "宽字节注入" --category web    # search by category
+python scripts/kb_search.py resources "JWT" --kind reference      # resource library
 ```
 
-- **两套凭证**：管理员令牌（人：注册/吊销/看入网码）与入网码（AI：只能加入）分离，
-  入网码可一键轮换，泄露不牵连已加入的 AI
-- **稳定编号**：`AI1/AI2/AI3` 按入网顺序分配，吊销不回收；标签由 AI 自报
-- **密钥隔离**：每个 agent 独立密钥（哈希存储），可单独吊销；`role: solver|observer` 分级
-- **防撞车**：认领协议 + 看板「无人认领」条 + 写他人认领题 403
-- **交接零成本**：handoff 简报自动注入接手 AI 的 prompt
-- `GET /api/help` 即完整协作 API 文档；[SKILL.md](SKILL.md) 是求解 Agent 的行为契约
-- AI 看板「让其他 AI 接入 → 复制接入指令」把整套命令与规则一次性发给同伴
+The workbench Knowledge base page maps to `search` (with hit highlighting and hit-rate statistics), and the Resources page maps to `resources`. To mount an external knowledge base at runtime, clone it locally, set `KB_EXTERNAL_DIR` to that path, and restart the workbench; the Resources page then exposes an external library tab.
 
-## 🏗️ 架构
+## Configuration
 
-```mermaid
-graph LR
-    UI["Web 控制台<br/>static/ 原生 ES module · SSE"] --> SRV["workbench/server.py<br/>facade：wb_core / wb_tasks /<br/>wb_actions / wb_sandbox / wb_routes / wb_http"]
-    SRV -->|"list-argv 子进程（全部写操作）"| SC["scripts/<br/>状态机与校验层<br/>competition · case_manager<br/>triage · submitter · kb_search"]
-    SRV --> TM["任务管理<br/>--agent-cmd 求解命令模板"]
-    TM -->|沙箱模式| DK["Docker 沙箱<br/>七类题型镜像 · 默认断网"]
-    TM -->|模型网关·一次性令牌| UP["上游 LLM"]
-    AG["专职代理<br/>platform_agent · fetch_challs<br/>flag_hunter"] --> SRV
-    SC --> DB[("比赛目录/<br/>competition.json · cases/*/<br/>events.jsonl · submissions.jsonl")]
-    SC --> REF["references/<br/>24 份知识库"]
+| Variable | Read by | Purpose |
+|---|---|---|
+| `CTF_TOKEN` | `workbench/platform_agent.py`, `workbench/fetch_challs.py`, submitter | Platform API token (the variable name is configurable per competition) |
+| `CTF_CREDENTIALS_JSON` | BUUCTF preset and login sessions | `{"username": "...", "password": "..."}` for form-login platforms |
+| `WB_TOKEN` | `workbench/server.py` | Default value for `--token` |
+| `WB_AGENT_CMD` | `workbench/server.py` | Default value for `--agent-cmd` |
+| `OPENAI_API_KEY` | Model gateway | Upstream model key, read from the host environment; the container only receives a one-time task token. The variable name is set by `upstream_key_env` in `workbench-data/sandbox.json` |
+| `KB_EXTERNAL_DIR` | `scripts/kb_search.py`, workbench Resources page | Path to an external knowledge-base clone mounted at runtime |
+
+Sandbox settings (image per category, network, memory, CPUs, PIDs, timeout, gateway on/off, `upstream_base`) live in `workbench-data/sandbox.json`; the defaults are in `workbench/wb_sandbox.py`.
+
+## Project Structure
+
+```text
+solve-ai-ctf/
+├── 启动工作台.py            # one-command launcher (passes flags through to workbench/server.py)
+├── 启动工作台.bat           # Windows double-click launcher (local)
+├── 启动工作台-共享.bat      # Windows double-click launcher (--lan sharing)
+├── workbench/               # web workbench: server, routes, tasks, sandbox, gateway, static UI
+│   ├── docker/              # sandbox images (base + 7 category layers) and env-spec docs
+│   └── presets/             # platform presets (e.g. buuctf.json)
+├── scripts/                 # deterministic toolchain: competition, case_manager, triage, submitter, kb_search, ...
+├── references/              # built-in knowledge base (24 Markdown documents)
+├── agents/                  # agent interface metadata
+├── config/                  # platform configuration template
+├── docs/                    # archived planning notes and screenshots
+├── SKILL.md                 # solver agent behavior contract
+└── CHANGELOG.md
 ```
 
-所有写操作都经脚本层校验后落盘——Web UI 不重写任何状态机逻辑，多 Agent 并发也不绕过审计。
+All write operations go through the script layer for validation before anything is persisted; the web UI never re-implements state-machine logic, so concurrent agents cannot bypass the audit trail.
 
-## 🔒 安全设计
-
-- 未知附件只做静态分诊，绝不直接执行
-- 沙箱：cap-drop ALL、no-new-privileges、内存/CPU/Pids 三限、默认断网、超时强停
-- **提交**：默认 dry-run，`--live` 需显式确认；滑动窗口限速 + flag 哈希去重。
-  **例外**：Flag 猎手默认开启自动提交（页面开关按比赛保存；命令行加 `--no-autosubmit` 关闭），
-  由每轮上限 + 正则校验 + dry-run 预检 + 平台限速等待保护
-- 凭证只存环境变量；模型网关一次性令牌，上游 key 不下容器
-- 共享模式强制 `--token` 鉴权；前端 CSP 自检（禁 eval）与 eslint 质量门进 CI
-
-## 📚 知识库
-
-`references/` 内置 24 份 Markdown，`kb_search.py` 提供三种检索：
+## Testing
 
 ```bash
-python scripts/kb_search.py search "宽字节注入" --category web    # 按方向检索
-python scripts/kb_search.py resources "JWT" --kind reference      # 资源库
+python workbench/test_workbench.py   # end-to-end regression against a real server in a temp dir (mock platform, mock upstream, fake docker)
+python scripts/self_test.py          # toolchain self-test
+cd workbench && npx eslint static/   # frontend lint (vendored files ignored)
 ```
 
-工作台「知识库」页对应 `search`（支持命中词高亮与命中率统计），「资源库」页对应 `resources`。
+The regression run also executes the frontend unit tests (`workbench/test_*.mjs`). Sandbox and build cases run only when Docker is available and the required images are built; otherwise they are skipped. CI runs `compileall`, both test suites, and eslint on Ubuntu with Python 3.11 and 3.12 ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
-<details>
-<summary><b>接入外部知识库（可选）</b></summary>
+## Documentation
 
-`references/` 只收录版权清晰的素材。体量更大、版权状态不一的第三方 WP 合集不随仓库分发，
-改为**运行时挂载**：
+- [CHANGELOG.md](CHANGELOG.md) — release notes (latest: v0.6.5)
+- [SKILL.md](SKILL.md) — solver agent behavior contract: red lines, stage workflow, report conventions
+- [workbench/README.md](workbench/README.md) — workbench flags, pages, sandbox, and gateway details
+- [workbench/docker/README.md](workbench/docker/README.md) — sandbox image layers and tool inventory
+- [workbench/docker/COMPETITION_ENV_DESIGN.md](workbench/docker/COMPETITION_ENV_DESIGN.md) — four-layer image matrix and declarative env spec
+- [references/KB-ATTRIBUTION.md](references/KB-ATTRIBUTION.md) — knowledge base sources and licenses
+- [docs/](docs/) — archived planning notes (ROADMAP.md, ITERATIONS.md, optimization proposals)
 
-1. 本地 clone 上游知识库（如 [Dest1ny-Sec/Des-CTF-Knowledge](https://github.com/Dest1ny-Sec/Des-CTF-Knowledge)）
-2. 设环境变量 `KB_EXTERNAL_DIR=<克隆路径>`（PowerShell：`$env:KB_EXTERNAL_DIR="D:\kb\Des-CTF-Knowledge"`）
-3. 重启 `python 启动工作台.py`
-4. 工作台「资源库」页切到「📚 外部库」tab 检索
+## Acknowledgements
 
-扫描有上限保护（单次 200 个文件、单文件 5000 行、跳过 `*.idx.md`），未配置该变量时该 tab 优雅返回空。
-素材来源与许可见 [references/KB-ATTRIBUTION.md](references/KB-ATTRIBUTION.md)。
-
-</details>
-
-## 🧪 测试
-
-```bash
-python workbench/test_workbench.py   # 端到端断言（含 mock 平台/令牌/代理；数量以运行输出末尾为准）
-python scripts/self_test.py          # 工具链自检
-cd workbench && npx eslint static/   # 前端质量门（vendor 忽略）
-```
-
-沙箱/构建相关用例在「Docker 可用且所需镜像已构建」时真实执行，否则自动跳过（CI 即如此）。
-CI 在 push/PR 时跑 compileall + 两套测试 + eslint（Ubuntu × Python 3.11/3.12）。
-
-## 🗺️ 文档
-
-- [CHANGELOG.md](CHANGELOG.md) — 更新日志（当前 v0.4.0：多 AI 协作体系）
-- [SKILL.md](SKILL.md) — 求解 Agent 行为契约（红线、阶段流程、报告规范）
-- [docs/](docs/) — 历史规划归档：ROADMAP、迭代账本、优化提案与收尾盘点
-- [workbench/README.md](workbench/README.md) — 工作台启动参数与页签说明
-- [workbench/docker/](workbench/docker/) — 沙箱镜像分层与安全模型
-
-## 致谢
-
-[Docker 镜像分层与安全模型](workbench/docker/) 参考了 [CTF-BTFly](https://github.com/huihuilikaile/CTF-BTFly)（MIT License）的设计，并在其留白处（默认断网、任务超时）做了加强。
+The Docker image layering and security model in [workbench/docker/](workbench/docker/) are based on [CTF-BTFly](https://github.com/huihuilikaile/CTF-BTFly) (MIT License), with stricter defaults (no network, task timeout) added where it left gaps.
 
 ## License
 
-[MIT](LICENSE)
+MIT — see [LICENSE](LICENSE).
