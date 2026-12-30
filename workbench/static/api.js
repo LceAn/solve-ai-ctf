@@ -6,6 +6,8 @@
  *   - 其他设备的无令牌访客 = 队员浏览模式：只读数据照常看，写操作返回可读提示，绝不弹窗骚扰
  * 所有 /api 请求都必须经本文件的 api()/post()/apiFetch()：401 时自动续期并重试一次。 */
 
+import { toast } from "./ui.js";
+
 export function authHeaders(extra) {
   return { ...((window.__extraHeaders) || {}), ...(extra || {}) };
 }
@@ -69,13 +71,10 @@ async function renew() {
   if (saved) {
     localStorage.removeItem("wb.token");   // 令牌已更换或失效
     if (isLoopback() && await localLogin()) { authed = true; return true; }
-    // 这台浏览器以前是管理员，令牌换了才需要重输一次（新令牌在启动窗口的「令牌」一行）
-    const nt = prompt("访问令牌已更换，请输入新的访问令牌（服务器启动窗口里的「令牌」一行）：");
-    if (nt && await exchange(nt.trim())) {
-      localStorage.setItem("wb.token", nt.trim());
-      authed = true;
-      return true;
-    }
+    // 这台浏览器以前是管理员，令牌换了才需要重输一次（新令牌在启动窗口的「令牌」一行）。
+    // R215：此前在这里弹原生 prompt()。请求做到一半弹窗要令牌太突兀——改为一条提示指路，
+    // 输入框在 AI 看板 → 接入（loginWithToken）
+    toast("保存的访问令牌已更换：请到「AI 看板 → 接入」重新输入（服务器启动窗口的「令牌」一行）", true);
     authed = false;
     return false;
   }

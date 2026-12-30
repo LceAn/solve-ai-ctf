@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { categoryOf, categoriesOf, challengeStatus, isDone, boardSummary, filterChallenges } from './static/views/board-model.js';
+import { categoryOf, categoriesOf, challengeStatus, isDone, boardSummary, filterChallenges, boardSections } from './static/views/board-model.js';
 
 const challenges = [
   { name: 'RSA Gateway', slug: 'rsa', category: 'Crypto', points: 500, description: '残缺证书', case: { exists: true, status: 'solved' } },
@@ -12,10 +12,10 @@ const challenges = [
   { name: 'Not initialized', slug: 'new', points: null, case: { exists: false } },
 ];
 test('summary counts blocked separately from work in progress', () => {
-  assert.deepEqual(boardSummary(challenges), { total: 7, solved: 3, active: 2, blocked: 1, points: 950, solvedPoints: 600, percent: 43 });
+  assert.deepEqual(boardSummary(challenges), { total: 7, solved: 3, open: 4, active: 2, blocked: 1, points: 950, solvedPoints: 600, percent: 43 });
 });
 test('empty competition is zero, never NaN', () => {
-  assert.deepEqual(boardSummary([]), { total: 0, solved: 0, active: 0, blocked: 0, points: 0, solvedPoints: 0, percent: 0 });
+  assert.deepEqual(boardSummary([]), { total: 0, solved: 0, open: 0, active: 0, blocked: 0, points: 0, solvedPoints: 0, percent: 0 });
 });
 test('non-numeric points do not poison totals', () => {
   assert.equal(boardSummary([{ points: 'invalid' }, { points: undefined }]).points, 0);
@@ -49,4 +49,38 @@ test('default filters preserve all challenges without mutating the source', () =
   assert.deepEqual(filterChallenges(challenges), challenges);
   categoriesOf(challenges); boardSummary(challenges);
   assert.equal(JSON.stringify(challenges), original);
+});
+test('quick filters agree with summary and exclude invalid or abandoned work', () => {
+  const all = challenges.concat(['invalid', 'abandoned', 'triaged'].map(status => ({
+    slug: status, case: {exists: true, status},
+  })));
+  const stats = boardSummary(all);
+  const slugs = status => filterChallenges(all, {status}).map(c => c.slug);
+  assert.deepEqual(slugs('open'), ['web', 'pending', 'run', 'new', 'triaged']);
+  assert.deepEqual(slugs('active'), ['pending', 'run']);
+  assert.deepEqual(slugs('done'), ['rsa', 'closed', 'submitted']);
+  for (const status of ['open', 'active', 'blocked']) assert.equal(stats[status], slugs(status).length);
+  assert.equal(slugs('done').length, stats.solved);
+  assert.equal(filterChallenges(all, {status:'open', category:'web', query:'run'}).length, 1);
+});
+test('no_case targets only missing cases, preserving the legacy new filter', () => {
+  const all = [...challenges, {slug:'ready', case:{exists:true, status:'new'}}];
+  assert.equal(filterChallenges(all, {status:'new'}).length, 2);
+  assert.deepEqual(filterChallenges(all, {status:'no_case'}).map(c=>c.slug), ['new']);
+});
+test('flat sorting crosses category boundaries without changing the source order', () => {
+  const source = Object.freeze(challenges.slice());
+  const ordered = sort => boardSections(source, sort, false)[0][1].map(c => c.slug);
+  assert.deepEqual(ordered('open'), ['pending','web','run','new','rsa','closed','submitted']);
+  assert.deepEqual(ordered('points'), ['rsa','pending','web','submitted','run','closed','new']);
+  assert.deepEqual(ordered('category'), ['rsa','pending','web','run','closed','new','submitted']);
+  assert.deepEqual(source, challenges);
+});
+test('grouping sorts within each category, keeping ties stable and unscored items last', () => {
+  const all = [null, 0, 'unknown', -5, '10', 10].map((points, slug) => ({points, slug, category:'web'}));
+  all.push(challenges[0]);
+  const sections = boardSections(all, 'points', true);
+  assert.deepEqual(sections.map(([cat]) => cat), ['crypto','web']);
+  assert.deepEqual(sections[1][1].map(c=>c.slug), [4,5,1,3,0,2]);
+  assert.deepEqual(boardSections([], 'points', true), []);
 });

@@ -3,7 +3,9 @@
 [data-theme="light"] {
   --bg: #f5f6f8; --bg2: #fff; --bg3: #f0f3f5; --bg4: #e7edf0;
   --inset-bg: #f6f8f9; --border: #e2e7eb; --border2: #c5d0d7;
-  --fg: #202e38; --muted: #596a77; --muted2: #697986; --muted3: #73838e;
+  --fg: #202e38; --muted: #4f5f6c; --muted2: #5c6c79; --muted3: #73838e;   /* R215：muted2 此前 4.15，加深到 4.5 以上 */
+  --badge-tint: 42%;   /* 徽章 / 标签文字里状态色占的比例，其余混入前景色（见 style.css .badge） */
+  --grade-1: #5b6b7d; --grade-2: #0f7a5a; --grade-3: #0b7285; --grade-4: #8a661f; --grade-5: #a8322a;
   --accent: #16746d; --accent2: #23867d; --green: #18774f; --red: #b9464f;
   --yellow: #8a661f; --orange: #a56524; --purple: #7460a9; --teal: #187c85;
   --accent-bg: #e4f2ef; --accent-bg-soft: #f0f8f6; --accent-ring: #c0ded7;
@@ -17,6 +19,8 @@
   --bg: #10151c; --bg2: #171f28; --bg3: #1e2833; --bg4: #283543;
   --inset-bg: #121a23; --border: #2a3541; --border2: #405161;
   --fg: #e6edf3; --muted: #a4b2bf; --muted2: #91a1af; --muted3: #8394a4;
+  --badge-tint: 65%;
+  --grade-1: #94a3b8; --grade-2: #34d399; --grade-3: #2dd4bf; --grade-4: #fbbf24; --grade-5: #fb923c;
   --accent: #58baa9; --accent2: #7acbbb; --green: #71c59b; --red: #e58b93;
   --yellow: #d8bb75; --orange: #d9a267; --purple: #b29cda; --teal: #77bcc7;
   --accent-bg: #203c3a; --accent-bg-soft: #1a2c2d; --accent-ring: #365e57;
@@ -54,7 +58,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 .collapse-btn { padding: 0; color: var(--muted2); }
 #tabs { padding: 10px 12px 16px; }
 .nav-group + .nav-group { margin-top: 10px; }
-.nav-group-label { padding: 9px 11px 5px; font-size: 10.5px; color: var(--muted2); }
+.nav-group-label { padding: 9px 11px 5px; font-size: 11px; color: var(--muted2); }
 #tabs button { height: 35px; padding: 0 11px; gap: 11px; border-radius: 7px; }
 #tabs button .ic { width: 17px; height: 17px; }
 #tabs button.on { color: var(--accent); }
@@ -64,7 +68,7 @@ body[data-tab="detail"] .subnav { padding: 4px 2px 8px 10px; gap: 2px 4px; }
 #tabs .subnav .subitem { height: 27px; padding: 0 5px; gap: 5px; font-size: 11px; }
 #tabs .subnav .subitem .lbl { white-space: nowrap; }
 .sb-foot { padding: 12px 17px; }
-.sb-foot-meta { opacity: 1; font-size: 10px; color: var(--muted2); }
+.sb-foot-meta { opacity: 1; font-size: 11px; color: var(--muted2); }
 #topbar { height: 68px; flex: none; padding: 0 32px; gap: 18px; background: var(--topbar-bg); }
 .competition-switch { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .workspace-label { font-size: 11px; white-space: nowrap; color: var(--muted2); }
@@ -81,41 +85,56 @@ main { padding: 30px 32px 48px; min-height: 0; scrollbar-gutter: stable; }
 .board-page-head .ph-actions { gap: 8px; align-self: flex-end; padding-bottom: 3px; }
 .board-page-head .ph-actions button { height: 36px; }
 
-/* A single four-column summary, with secondary inventory kept on its own quiet line. */
-.overview-summary { display: grid; grid-template-columns: 1.3fr 1fr 1fr 1.2fr; background: var(--bg2); border: 1px solid var(--border); border-radius: 13px; overflow: hidden; }
-.summary-progress, .summary-metric { padding: 23px 24px 20px; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 11px; }
-.summary-progress { background: var(--accent-bg-soft); }
-.summary-metric { border-left: 1px solid var(--border); }
-.metric-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
-.metric-label > span { color: var(--accent); font: 11px var(--mono); }
-.metric-value { display: block; font-size: 32px; font-weight: 650; letter-spacing: -.04em; line-height: 1.1; font-variant-numeric: tabular-nums; color: var(--fg); }
-.metric-value small { margin-left: 9px; font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--muted2); }
+/* Progress and points share one readout. The other tiles filter the whole competition. */
+.overview-summary { display: grid; grid-template-columns: minmax(255px, 1.5fr) repeat(3, minmax(0, 1fr)); background: var(--bg2); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+.summary-progress, button.summary-metric { height: auto; padding: 19px 24px; min-width: 0; display: flex; gap: 7px; }
+.summary-progress { background: var(--accent-bg-soft); align-items: center; gap: clamp(14px, 1.6vw, 26px); }
+.progress-ring { position: relative; width: clamp(65px, 6.5vw, 88px); aspect-ratio: 1; flex: none; display: grid; place-items: center; color: var(--accent); }
+.progress-ring svg { position: absolute; inset: 0; width: 100%; transform: rotate(-90deg); fill: none; stroke: var(--accent-ring); stroke-width: 7px; }
+.progress-ring circle + circle { stroke: var(--accent); }
+.progress-ring span { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.progress-ring small { font-size: 12px; margin-left: 1px; }
+.summary-numbers { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.metric-label { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 550; color: var(--muted); }
+.metric-label svg { width: 17px; height: 17px; fill: none; stroke: var(--metric-color); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.metric-label > span { margin-left: auto; color: var(--muted2); font-size: 14px; }
+.metric-value { display: block; font-size: 31px; font-weight: 650; letter-spacing: -.04em; line-height: 1.1; font-variant-numeric: tabular-nums; color: var(--fg); }
+.metric-value small { margin-left: 8px; font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--muted2); }
 .summary-progress .metric-value { color: var(--accent); }
-.summary-progress .progress { margin: 0; height: 5px; border: none; background: var(--accent-ring); }
-.metric-note { color: var(--muted2); font-size: 11px; margin-top: auto; }
-button.blocked-metric { width: auto; height: auto; text-align: left; border: 0; border-left: 1px solid var(--border); border-radius: 0; background: transparent; box-shadow: none; }
-button.blocked-metric:hover { background: var(--overlay-strong); }
-.blocked-metric:focus-visible { outline-offset: -3px; }
-.metric-value.has-blocked { color: var(--red); }
-.overview-meta { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; color: var(--muted2); font-size: 11px; padding: 12px 2px 25px; }
+.metric-note { color: var(--muted2); font-size: 12px; font-weight: 400; margin-top: auto; overflow-wrap: anywhere; }
+.metric-note b { font-weight: 600; color: var(--fg); }
+button.summary-metric { --metric-color: var(--accent); flex-direction: column; align-items: stretch; text-align: left; border: 0; border-left: 1px solid var(--border); border-radius: 0; background: transparent; box-shadow: none; white-space: normal; }
+.summary-metric[data-quick="active"] { --metric-color: var(--purple); }
+.summary-metric[data-quick="blocked"] { --metric-color: var(--red); }
+button.summary-metric:hover { transform: none; background: color-mix(in srgb, var(--metric-color) 5%, var(--bg2)); }
+button.summary-metric[aria-pressed="true"] { box-shadow: inset 0 -3px var(--metric-color); background: color-mix(in srgb, var(--metric-color) 9%, var(--bg2)); }
+button.summary-metric:focus-visible { outline-offset: -4px; }
+.overview-meta { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; color: var(--muted2); font-size: 12px; padding: 11px 2px 20px; }
 .overview-meta b { font-weight: 600; color: var(--muted); margin-left: 4px; font-variant-numeric: tabular-nums; }
 .overview-meta .last-activity { margin-left: auto; }
+.board-notice > span:nth-child(2) { min-width: 0; overflow-wrap: anywhere; }
 
 /* Filters never replace the search input while typing; category buttons are actual toggles. */
-.board-tools { background: none; border: 0; box-shadow: none; padding: 0; gap: 10px; margin: 0 0 18px; }
+.board-tools { background: none; border: 0; box-shadow: none; padding: 0; gap: 10px; margin: 0 0 12px; }
 .board-search { flex: 1 1 220px; }
 .board-search svg { position: absolute; width: 17px; height: 17px; left: 12px; top: 11px; color: var(--muted2); pointer-events: none; }
 .board-search input { height: 40px; padding-left: 37px; border-color: var(--border); background: var(--bg2); }
-.board-tools select { height: 40px; min-width: 130px; border-color: var(--border); }
-.board-tools #boardClear { height: 38px; background: transparent; border-color: transparent; color: var(--muted2); }
-.board-tools #boardClear:hover { background: var(--bg3); color: var(--fg); }
+.board-tools select { height: 40px; min-width: 116px; border-color: var(--border); }
+.layout-switch { display: flex; padding: 3px; border-radius: 9px; background: var(--bg2); border: 1px solid var(--border); gap: 2px; }
+.layout-switch button { border: none; background: transparent; color: var(--muted); padding: 0; display: grid; place-items: center; width: 36px; height: 32px; border-radius: 6px; }
+.layout-switch button:hover { background: var(--bg3); transform: none; }
+.layout-switch button[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent); }
+.layout-switch svg { width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; fill: none; }
+.filter-result { margin-left: auto; display: flex; gap: 10px; align-items: center; flex: none; }
+#boardClear { height: 32px; padding: 0 7px; font-size: 12px; background: transparent; border-color: transparent; color: var(--accent); }
+#boardClear:hover { background: var(--accent-bg); transform: none; }
 .group-switch { display: flex; align-items: center; gap: 7px; white-space: nowrap; font-size: 12px; color: var(--muted); padding: 0 5px; }
-.board-categories { display: flex; align-items: center; gap: 12px; padding-bottom: 16px; }
+.board-categories { display: flex; align-items: center; gap: 12px; padding-bottom: 14px; }
 .category-options { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .category-filter { display: inline-flex; align-items: center; gap: 7px; padding: 0 11px; border: 1px solid transparent; border-radius: 7px; background: transparent; height: 32px; font: 11px var(--font); color: var(--muted); }
 .category-filter > i { width: 6px; height: 6px; border-radius: 50%; background: var(--cat); }
-.category-filter > span { font: 10px var(--mono); color: var(--muted2); }
-.category-filter.on { background: var(--bg2); border-color: var(--border2); color: var(--fg); box-shadow: var(--shadow-soft); font-weight: 600; }
+.category-filter > span { font: 11px var(--mono); color: var(--muted2); }
+.category-filter.on { background: var(--accent-bg); border-color: var(--accent-ring); color: var(--accent); font-weight: 600; }
 .category-filter.on > span { color: var(--accent); }
 .board-filter-count { font-size: 11px; white-space: nowrap; flex: none; }
 
@@ -124,19 +143,19 @@ button.blocked-metric:hover { background: var(--overlay-strong); }
 button.ch-card { height: auto; min-width: 0; padding: 18px 20px 0; text-align: left; display: flex; flex-direction: column; align-items: stretch; background: var(--bg2); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-soft); white-space: normal; font-weight: 400; }
 button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow: var(--shadow-card); }
 .card-topline { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 11px; }
-.card-category { color: var(--muted); font: 10px var(--mono); letter-spacing: .08em; display: flex; align-items: center; gap: 7px; }
+.card-category { color: var(--muted); font: 11px var(--mono); letter-spacing: .08em; display: flex; align-items: center; gap: 7px; }
 .card-category::before { content: ""; width: 6px; height: 6px; border-radius: 2px; background: var(--cat); }
 .ch-card .pts { font: 600 13px var(--mono); color: var(--muted); }
-.ch-card .pts small { font: 10px var(--font); font-weight: 400; }
+.ch-card .pts small { font: 11px var(--font); font-weight: 400; }
 .ch-card .name { display: block; flex: none; font-size: 17px; font-weight: 650; line-height: 1.4; color: var(--fg); letter-spacing: -.015em; white-space: normal; overflow-wrap: anywhere; }
 .card-statusline { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 10px; }
-.card-statusline .badge { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; font-size: 10.5px; }
+.card-statusline .badge { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; font-size: 11px; }
 .status-dot { display: inline-block; width: 4px; height: 4px; border-radius: 50%; background: currentColor; }
-.difficulty, .running-label { font-size: 10.5px; color: var(--muted2); }
-.running-label { color: var(--accent); }
+.difficulty, .running-label { font-size: 11px; color: var(--muted2); }
+.running-label, .env-label { color: var(--accent); font-size: 11px; }
 .ch-card .desc { min-height: 38px; margin: 13px 0 17px; font-size: 12px; line-height: 1.65; color: var(--muted); overflow-wrap: anywhere; }
 .ch-card .no-description { color: var(--muted2); }
-.card-footer { display: flex; align-items: center; gap: 14px; margin-top: auto; padding: 12px 0; border-top: 1px solid var(--border); color: var(--muted2); font-size: 10.5px; }
+.card-footer { display: flex; align-items: center; gap: 14px; margin-top: auto; padding: 12px 0; border-top: 1px solid var(--border); color: var(--muted2); font-size: 11px; }
 .card-footer b { margin-left: 3px; font: 11px var(--mono); color: var(--muted); }
 .candidate-check { color: var(--green); font-style: normal; margin-left: 3px; }
 .card-footer .card-arrow { margin-left: auto; font-size: 16px; color: var(--muted2); }
@@ -146,6 +165,24 @@ button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow
 .cat-head .muted { font-size: 11px; }
 .category-rule { height: 1px; background: var(--border); flex: 1; }
 .board-empty { padding: 48px 20px; }
+
+/* The same native buttons serve both views, including focus and keyboard behavior. */
+#boardGrid.board-list { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.board-list button.ch-card {
+  display: grid; grid-template-columns: 102px minmax(0, 1fr) minmax(128px, .58fr) 84px minmax(245px, .85fr);
+  grid-template-areas: "category title status points details";
+  align-items: center; gap: 14px; padding: 12px 18px; border-radius: 9px; min-height: 56px;
+}
+.board-list .card-topline { display: contents; }
+.board-list .card-category { grid-area: category; overflow-wrap: anywhere; }
+.board-list .card-category::before { flex: none; }
+.board-list .name { grid-area: title; font-size: 14px; }
+.board-list .card-statusline { grid-area: status; margin: 0; gap: 5px 8px; }
+.board-list .pts { grid-area: points; text-align: right; }
+.board-list .desc { display: none; }
+.board-list .card-footer { grid-area: details; margin: 0; padding: 0 0 0 16px; border-top: 0; border-left: 1px solid var(--border); gap: 12px; flex-wrap: wrap; }
+.board-list .cat-head { margin: 10px 0 4px; }
+.board-list button.ch-card:hover { background: var(--accent-bg-soft); border-color: var(--accent-ring); box-shadow: none; }
 .empty-symbol { display: grid; place-items: center; width: 44px; height: 44px; background: var(--bg3); margin: 0 auto 14px; border-radius: 12px; font-size: 26px; color: var(--muted); }
 
 /* Detail: title, metadata, state changes and maintenance actions have distinct rows. */
@@ -153,12 +190,25 @@ button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow
 .challenge-identity { display: flex; align-items: flex-start; gap: 14px; }
 .challenge-identity > div { flex: 1; min-width: 0; }
 .challenge-identity h3 { margin: 5px 0 7px; font-size: 24px; font-weight: 650; overflow-wrap: anywhere; text-transform: none; }
-.challenge-kicker { font: 10px var(--mono); color: var(--muted); letter-spacing: .09em; }
+.challenge-kicker { font: 11px var(--mono); color: var(--muted); letter-spacing: .09em; }
 .challenge-meta { font-size: 12px; color: var(--muted2); overflow-wrap: anywhere; }
 .challenge-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--border); margin: 20px -22px 0; padding: 12px 22px; background: var(--inset-bg); }
 .challenge-actions select { max-width: 150px; font-size: 12px; }
 .challenge-actions .action-divider { width: 1px; height: 20px; background: var(--border2); margin: 0 4px; }
 .subtabs { padding: 3px; border-bottom: 1px solid var(--border); gap: 5px; }
+/* R215：工作区的子页签单行排开，放不下时在自己这一行里横向滚动（此前换行后「⇤ 收起」单独掉到第二行）；
+   「⇥ 全部 / ⇤ 收起」靠右 */
+#detailSubtabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+#detailSubtabs button { flex: none; white-space: nowrap; }
+#detailSubtabs [data-st="__expand"] { margin-left: auto; }
+/* R215：表格一律在 .table-wrap 里（app.js 的 wrapTables 负责包）：窄屏上只有表格这一块横向滚动，
+   不再把整个页面撑宽；列多的表给一个最小宽度，免得「入门」被挤成两行 */
+.table-wrap { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
+.table-wrap.table-wide > table { min-width: 560px; }
+@media (max-width: 600px) { .table-wrap.table-wide > table { min-width: 520px; } }
+/* R215：区块标题里的说明文字放不下时整体换行，而不是把标题挤成「设备连 / 接」 */
+h3 { flex-wrap: wrap; }
+h3 .muted { white-space: normal; }
 .subtabs button { border: 0; background: transparent; color: var(--muted); border-radius: 6px; }
 .subtabs button.on { background: var(--accent-bg); color: var(--accent); box-shadow: none; }
 .ov-facts { background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; gap: 12px; margin: 0 0 16px; }
@@ -171,7 +221,9 @@ button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow
   #topbar { padding: 0 24px; gap: 12px; }
   .current-page { display: none; }
   main { padding: 26px 24px 40px; }
-  .summary-progress, .summary-metric { padding: 20px 18px; }
+  .summary-progress, button.summary-metric { padding: 17px 16px; }
+  .board-list button.ch-card { grid-template-columns: 88px minmax(0, 1fr) 126px 68px 234px; gap: 10px; padding: 12px; }
+  .board-list .card-footer { padding-left: 10px; gap: 10px; }
   .metric-value { font-size: 28px; }
 }
 @media (max-width: 1023px) {
@@ -192,20 +244,32 @@ button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow
   main { padding: 24px 18px 40px; }
   .page-head { flex-wrap: wrap; gap: 16px; }
   .page-head h2 { font-size: 24px; }
-  .overview-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .summary-progress, .summary-metric { padding: 18px; }
-  .summary-metric:nth-child(n+3) { border-top: 1px solid var(--border); }
-  button.blocked-metric { border-left: 0; }
-  .overview-meta { gap: 10px 18px; padding: 12px 0 24px; }
-  .overview-meta .last-activity { margin-left: 0; }
-  .board-tools { gap: 8px; }
-  .board-search { flex-basis: calc(100% - 150px); min-width: 0; }
+  .overview-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .summary-progress { grid-column: 1/-1; padding: 12px 16px; gap: 12px; }
+  .summary-numbers { flex: 1; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: center; }
+  .summary-numbers .metric-note { grid-column: 2; grid-row: 1/3; text-align: right; margin: 0; }
+  .progress-ring { width: 58px; }
+  .progress-ring span { font-size: 16px; }
+  button.summary-metric { padding: 12px; gap: 6px; border-top: 1px solid var(--border); }
+  button.summary-metric:first-of-type { border-left: 0; }
+  .summary-metric .metric-note { display: none; }
+  .overview-meta { gap: 6px 12px; padding: 10px 0 16px; font-size: 11px; }
+  .board-notice { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; padding: 10px; gap: 7px; font-size: 12px; }
+  .board-notice #boardSync { min-height: 32px; padding: 0 7px; }
+  .board-tools { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; gap: 8px; }
+  .board-search { grid-column: 1/3; min-width: 0; }
+  .layout-switch { grid-column: 3; grid-row: 1; justify-self: end; }
+  .board-tools select { min-width: 0; width: 100%; padding-left: 7px; font-size: 12px; }
   .group-switch { padding: 4px 0; flex: 1; }
-  .board-categories { flex-wrap: wrap; gap: 10px; }
+  .board-categories { flex-wrap: wrap; gap: 4px; padding-bottom: 10px; }
   .category-options { flex-wrap: nowrap; width: 100%; overflow-x: auto; padding-bottom: 3px; }
   .category-filter { flex: none; }
   #boardGrid { grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); }
+  .filter-result { width: 100%; flex-direction: row-reverse; justify-content: space-between; min-height: 26px; }
   .board-filter-count { margin-left: 0; text-align: left; }
+  .board-list button.ch-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title points" "category status" "details details"; gap: 6px 10px; padding: 12px 14px 8px; }
+  .board-list .card-statusline { justify-content: flex-end; max-width: 160px; }
+  .board-list .card-footer { border: none; border-top: 1px solid var(--border); padding: 7px 0 0; }
   .subtabs { flex-wrap: nowrap; overflow-x: auto; }
   .subtabs button { flex: none; white-space: nowrap; }
   .challenge-identity h3 { font-size: 21px; }
@@ -216,16 +280,29 @@ button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow
 }
 @media (max-width: 480px) {
   main { padding: 20px 14px 32px; }
-  .share-chip { padding: 0 8px; font-size: 10px; }
-  .board-page-head .ph-actions { width: 100%; margin: 0; padding: 0; }
-  .board-page-head .ph-actions button { flex: 1; }
+  .share-chip { padding: 0 8px; font-size: 11px; }
+  .board-page-head { gap: 10px; margin-bottom: 16px; }
+  .board-page-head .ph-actions { margin-left: auto; gap: 6px; padding: 0; }
+  .board-page-head .ph-actions button { padding: 0 9px; font-size: 12px; }
+  .board-page-head h2 { font-size: 21px; }
   .metric-value { font-size: 28px; }
   .metric-value small { margin-left: 5px; font-size: 11px; }
-  .summary-progress, .summary-metric { padding: 16px 14px; }
+  .summary-metric .metric-label { font-size: 12px; gap: 4px; }
+  .metric-label > span { display: none; }
+  .summary-numbers .metric-note b { display: inline-block; }
+  .summary-numbers .metric-note { font-size: 11px; }
   .challenge-heading { padding: 18px 16px 0; }
   .challenge-actions { margin: 18px -16px 0; padding: 12px 16px; }
   .challenge-identity { gap: 8px; flex-wrap: wrap; }
   .challenge-identity > div { flex-basis: 100%; }
+}
+
+@media (max-width: 375px) {
+  .board-tools { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .layout-switch { grid-column: 2; grid-row: 3; }
+  .board-list .card-statusline { max-width: 130px; }
+  .overview-meta .last-activity { margin-left: 0; }
+  button.summary-metric { padding: 10px 8px; }
 }
 
 /* ---------- 文件夹导入横幅（比赛/ 下有未导入的「分类/题目」目录树） ---------- */
@@ -275,3 +352,45 @@ button.ch-card:hover { transform: none; border-color: var(--border2); box-shadow
 .help-api .help-row { display: flex; gap: 10px; padding: 4px 0; border-bottom: 1px dashed var(--border); }
 .help-api .help-row code { flex: 0 0 44%; min-width: 0; word-break: break-all; }
 .help-api .help-row span { flex: 1; min-width: 0; color: var(--muted); }
+
+/* R215：矮屏（笔记本、窗口没拉满）侧栏 16 项排不下，最后一段「管理」要滚动才看得到——压一压行高 */
+@media (max-height: 760px) and (min-width: 1024px) {
+  .brand { height: 54px; }
+  #tabs { padding: 6px 12px 10px; }
+  .nav-group + .nav-group { margin-top: 4px; }
+  .nav-group-label { padding: 6px 11px 3px; }
+  #tabs button { height: 30px; }
+  .sb-foot { padding: 8px 17px; }
+}
+
+/* R215：时间线工具条——筛选 chip 换行排列，「导出 MD」靠右（此前 margin-left:auto 写在行内按钮上，
+   不起作用，只是跟在最后一个 chip 后面）；选中的 chip 用主题色 */
+.tl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 0 0 8px; }
+.tl-chip { margin: 0 4px 4px 0; }
+.tl-chip.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.tl-export { margin-left: auto; }
+
+/* R215：知识库检索表单——宽屏一行排开（关键词 · 类别 · 检索），窄屏才分成两行 */
+@media (min-width: 900px) {
+  #kbForm { display: grid; grid-template-columns: minmax(0, 1fr) 190px auto; gap: 8px; }
+  #kbForm input, #kbForm select { flex: none; width: 100%; min-width: 0; }
+}
+
+/* R215：文件 / 日志的目录树（views/files.js）——目录可展开，文件行带下载 */
+#fileTree .trow { width: 100%; height: auto; padding: 3px 6px; }
+#fileTree button.trow { border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
+#fileTree .trow .caret { width: 12px; flex: none; color: var(--muted2); }
+#fileTree .trow .fname { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#fileTree .trow .sz { margin-left: auto; flex: none; }
+#fileTree .fkids { margin-left: 12px; padding-left: 4px; border-left: 1px solid var(--border); }
+#fileTree > p.muted, #fileTree .fkids > p.muted { margin: 4px 6px; }
+/* 下载入口平时淡淡的，鼠标移到这一行（或键盘聚焦）才亮——此前每行一枚实心灰色大按钮 */
+/* 点击区至少 24×24（WCAG 2.2 目标尺寸）：23×20 的纯 ⬇ 在触屏上戳不准；平时淡，悬停 / 聚焦才亮 */
+.tree .trow .dl { flex: none; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 24px; min-height: 24px; padding: 0 4px; border-radius: 6px; text-decoration: none;
+  color: var(--muted2); opacity: .45; }
+.tree .trow:hover .dl, .tree .trow:focus-within .dl, .tree .trow .dl:focus-visible { opacity: 1; background: var(--bg3); }
+
+/* R215：连接监控的「更新于」一行；客户端标识与路径太长时在单元格内换行 */
+.conn-meta { margin: -4px 2px 12px; }
+.conn-ua, .conn-paths { min-width: 160px; overflow-wrap: anywhere; }

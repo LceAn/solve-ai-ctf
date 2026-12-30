@@ -60,17 +60,17 @@ export function renderFlags() {
     <div class="panel">
       <h3>Flag 流水线 <span class="muted">每个候选只出现在它所处的状态分区</span></h3>
       <div class="pipe">
-        ${pipeStep("扫描发现", all.length, "#8b96a8")}
+        ${pipeStep("扫描发现", all.length, "var(--muted2)")}
         <span class="pipe-arrow">→</span>
-        ${pipeStep("待校验", unv.length, "#fbbf24")}
+        ${pipeStep("待校验", unv.length, "var(--yellow)")}
         <span class="pipe-arrow">→</span>
-        ${pipeStep("可提交", val.length, "#34d399")}
+        ${pipeStep("可提交", val.length, "var(--green)")}
         <span class="pipe-arrow">→</span>
-        ${pipeStep("已提交", subm.length, "#a78bfa")}
+        ${pipeStep("已提交", subm.length, "var(--purple)")}
         <span class="pipe-arrow">→</span>
-        ${pipeStep("已接受", acc.length, "#34d399")}
+        ${pipeStep("已接受", acc.length, "var(--green)")}
         <span class="pipe-arrow" title="驳回">⌫</span>
-        <span class="muted" style="font-size:11px">驳回 ${rej.length}</span>
+        <span class="muted pipe-rej" style="font-size:11px" title="没通过校验的候选"><b>× ${rej.length}</b> 驳回</span>
       </div>
       <div class="row" style="margin:14px 0 0">
         <button id="hunterBtn" class="primary">🚩 启动猎手扫描</button>

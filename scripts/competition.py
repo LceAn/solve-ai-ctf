@@ -524,6 +524,35 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_local_judge(args: argparse.Namespace) -> int:
+    """Opt in to offline grading for standalone practice competitions only."""
+    data = load_comp(args.comp_dir)
+    platform = data.get("platform") or {}
+    if (platform.get("submission_mode") not in (None, "", "local_digest")
+            or any(platform.get(k) for k in ("base_url", "submit", "migration", "login", "auth"))):
+        print("已对接平台的比赛不能切为本地判题，请另建练习比赛", file=sys.stderr)
+        return 2
+    if not any(c.get("slug") == args.slug for c in data.get("challenges", [])):
+        print("题目尚未注册", file=sys.stderr)
+        return 2
+    digest = args.sha256.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        print("请填写标准答案的 64 位 SHA-256 十六进制摘要", file=sys.stderr)
+        return 2
+    answers = platform.setdefault("answer_sha256", {})
+    if args.slug in answers and answers[args.slug] != digest:
+        print("本题已有不同的判题摘要，原记录已保留", file=sys.stderr)
+        return 2
+    if args.slug not in answers:
+        answers[args.slug] = digest
+        platform.update(submission_mode="local_digest", status="local")
+        data["platform"] = platform
+        save_comp(args.comp_dir, data)
+        append_event(args.comp_dir, "local_judge_configured", {"slug": args.slug})
+    print("已配置本地判题，仅在本机比对答案摘要")
+    return 0
+
+
 def cmd_set_docs(args: argparse.Namespace) -> int:
     """R43：设置比赛本地文档路径（外部目录，只读浏览；空串清除）。"""
     data = load_comp(args.comp_dir)
@@ -726,6 +755,12 @@ def parser() -> argparse.ArgumentParser:
     set_docs.add_argument("comp_dir", type=Path)
     set_docs.add_argument("--path", default="", help="本地文档目录（空串清除）")
     set_docs.set_defaults(func=cmd_set_docs)
+
+    local = sub.add_parser("local-judge", help="为独立练习比赛配置本地判题摘要")
+    local.add_argument("comp_dir", type=Path)
+    local.add_argument("slug")
+    local.add_argument("--sha256", required=True)
+    local.set_defaults(func=cmd_local_judge)
 
     event_cmd = sub.add_parser("event")
     event_cmd.add_argument("comp_dir", type=Path)

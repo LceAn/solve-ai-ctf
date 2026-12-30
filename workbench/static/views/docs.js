@@ -6,21 +6,32 @@ import { loadCompetition } from "../app.js";
 import { mdRender } from "../md.js";
 import { chOf } from "./detail.js";
 
+const downloadUrl = (path) =>
+  `/api/file?dir=${encodeURIComponent(S.dir)}&path=${encodeURIComponent(path)}&download=1`;
+
 export function renderDocs() {
-  if (!S.comp) return;
+  const view = $("#docView");
+  // R215：没选比赛时此前停在上一场比赛的列表上
+  if (!S.comp) {
+    ["#docList", "#artifactList", "#caseDocList", "#caseArtifactList"].forEach((id) => { $(id).innerHTML = ""; });
+    view.innerHTML = `<div class="empty-state fill"><b>还没有可用的比赛</b><p>用顶部的比赛选择器新建或导入一场比赛。</p></div>`;
+    return;
+  }
   bindExport();
-  const preview = $("#docView");
-  if (preview && !preview.innerHTML.trim()) {
-    preview.innerHTML = `<div class="empty-state fill"><b>未选择文档</b>
+  if (view && !view.innerHTML.trim()) {
+    view.innerHTML = `<div class="empty-state fill"><b>未选择文档</b>
       <p>从左侧列表选择一份 writeup 或复盘文档，这里会渲染 Markdown。</p></div>`;
   }
-  const row = (path, label, size, icon = "·") =>
-    `<div class="trow" data-p="${esc(path)}"><span>${icon}</span><span style="flex:1">${esc(label)}</span>
-     <span class="sz">${fmtSize(size)}</span></div>`;
+  const row = (path, label, size, icon = "·", kind = "doc") =>
+    `<div class="trow ${kind}" data-p="${esc(path)}"><span>${icon}</span><span style="flex:1">${esc(label)}</span>
+     <span class="sz">${fmtSize(size)}</span>
+     ${kind === "binary" ? `<a class="dl" href="${downloadUrl(path)}" download title="下载 ${esc(label)}"
+        aria-label="下载 ${esc(label)}">⬇</a>` : ""}</div>`;
   $("#docList").innerHTML = (S.comp.docs || []).map((d) =>
     row(`docs/${d.name}`, d.name, d.size)).join("") || "<p class='muted'>比赛级 docs/ 为空。</p>";
+  // R215：附件（压缩包 / 图片 / 安装包…）此前点了只会得到一句「二进制文件不支持预览」——现在带下载入口
   $("#artifactList").innerHTML = (S.comp.artifacts || []).map((a) =>
-    row(`artifacts/${a.name}`, a.name, a.size, "◆")).join("") || "<p class='muted'>比赛级 artifacts/ 为空。</p>";
+    row(`artifacts/${a.name}`, a.name, a.size, "◆", "binary")).join("") || "<p class='muted'>比赛级 artifacts/ 为空。</p>";
 
   const tree = S.caseData?._tree || [];
   const caseDocs = tree.filter((f) => f.type === "file" && /\.md$/i.test(f.path || ""));
@@ -28,12 +39,13 @@ export function renderDocs() {
     (/^(?:artifacts|solution)\//i.test(f.path || "") || /^(?:triage\.json|case\.json)$/i.test(f.path || "")));
   const casePrefix = S.caseDir ? `${S.caseDir}/` : "";
   $("#caseDocsTitle").textContent = S.slug ? `当前题目 WP / 复盘 · ${chOf(S.slug)?.name || S.slug}` : "当前题目 WP / 复盘";
-  $("#caseArtifactsTitle").textContent = S.slug ? `当前题目 artifacts / 日志 · ${chOf(S.slug)?.name || S.slug}` : "当前题目 artifacts / 日志";
+  $("#caseArtifactsTitle").textContent = S.slug ? `当前题目附件 / 日志 · ${chOf(S.slug)?.name || S.slug}` : "当前题目附件 / 日志";
   $("#caseDocList").innerHTML = S.slug
     ? (caseDocs.map((f) => row(`${casePrefix}${f.path}`, f.path, f.size, "📄")).join("") || "<p class='muted'>该题目还没有 WP / 复盘文档。</p>")
     : "<p class='muted'>先在题目工作区选择一道题。</p>";
+  // 题目工作区里的附件 / 日志多是文本（solve.py、triage.json），照旧点开预览
   $("#caseArtifactList").innerHTML = S.slug
-    ? (caseFiles.map((f) => row(`${casePrefix}${f.path}`, f.path, f.size, "◆")).join("") || "<p class='muted'>该题目还没有 artifacts 或日志。</p>")
+    ? (caseFiles.map((f) => row(`${casePrefix}${f.path}`, f.path, f.size, "◆")).join("") || "<p class='muted'>该题目还没有附件或日志。</p>")
     : "<p class='muted'>先在题目工作区选择一道题。</p>";
   // R68-DOC1：新建 writeup 模态框
   const nwb = document.getElementById("newWriteupBtn");
@@ -58,7 +70,7 @@ export function renderDocs() {
       else toast(r.error || "创建失败", true);
     };
   };
-  $$("#docList .trow, #caseDocList .trow").forEach((item) => item.onclick = () => openDoc(item.dataset.p));
+  $$("#docList .trow, #caseDocList .trow, #artifactList .trow").forEach((item) => item.onclick = () => openDoc(item.dataset.p));
   // R48-F2：本地文档路径（外部目录只读浏览）
   const extHost = document.getElementById("extDocsHost") || document.querySelector("#docList")?.parentElement;
   if (extHost) {
@@ -71,7 +83,6 @@ export function renderDocs() {
     if (!S.comp.docs_path) { host.innerHTML = "<p class='muted'>本地文档路径未设置（比赛管理 → 运维操作）。</p>"; }
     else {
       host.innerHTML = `<div class="muted" style="margin:8px 0 4px">本地文档路径：<span class="mono">${esc(S.comp.docs_path)}</span></div><div id="extDocList" class="muted">加载中…</div>`;
-      const list = document.getElementById("extDocList");
       api(`/api/docs/tree?dir=${encodeURIComponent(S.dir)}`).then((d) => {
         const list = document.getElementById("extDocList");
         if (!list) return;
@@ -82,8 +93,11 @@ export function renderDocs() {
         list.querySelectorAll("[data-docs-p]").forEach((b) => b.onclick = async () => {
           try {
             const d2 = await api(`/api/docs/file?dir=${encodeURIComponent(S.dir)}&path=${encodeURIComponent(b.dataset.docsP)}`);
-            openModal(`<h3>${esc(b.dataset.docsP)}</h3>
-              <pre class="out" style="max-height:60vh;overflow:auto">${esc(d2.content || d2.note || "")}</pre>
+            // R215：外部目录里的 Markdown 也渲染着读（此前一律塞进 <pre>，和左侧的 writeup 两副样子）
+            const body = /\.md$/i.test(b.dataset.docsP) && !d2.binary
+              ? `<div class="md" style="max-height:60vh;overflow:auto">${mdRender(d2.content || "")}</div>`
+              : `<pre class="out" style="max-height:60vh;overflow:auto">${esc(d2.content || d2.note || "")}</pre>`;
+            openModal(`<h3>${esc(b.dataset.docsP)}</h3>${body}
               <div class="row" style="justify-content:flex-end;margin-top:8px"><button id="docClose" class="primary">关闭</button></div>`);
             document.getElementById("docClose").onclick = closeModal;
           } catch (err) { toast(err.message, true); }
@@ -98,9 +112,13 @@ export async function openDoc(relPath) {
   view.innerHTML = "<p class='muted'>加载中…</p>";
   try {
     const r = await api(`/api/file?dir=${encodeURIComponent(S.dir)}&path=${encodeURIComponent(relPath)}`);
-    if (r.binary) { view.innerHTML = "<p class='muted'>二进制文件不支持预览。</p>"; return; }
+    if (r.binary) {
+      // 附件（压缩包 / 图片 / 安装包）：看不了就下载——此前这里只有一句「二进制文件不支持预览。」
+      view.innerHTML = `<p class="muted">这是二进制附件，不能在页面里预览。
+        <a href="${downloadUrl(relPath)}" download>下载 ${esc(relPath.split("/").pop())}（${fmtSize(r.size)}）</a></p>`;
+      return;
+    }
     view.innerHTML = mdRender(r.content);
-    const sum = S.caseData?._tree?.find((f) => f.path === "summary.md");
     view.dataset.open = relPath;
   } catch (e) { view.innerHTML = `<p style="color:var(--red)">读取失败：${esc(e.message)}</p>`; }
 }

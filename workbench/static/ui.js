@@ -68,11 +68,29 @@ export function toast(msg, kind = "info") {
   setTimeout(leave, kind === "err" ? 6000 : 2800);
   // 焦点可访问性：toast 容器 aria-live 已在 HTML 声明
 }
-export function busy(on) { $("#globalBusy")?.classList.toggle("on", !!on); }
+let busyCount = 0;   // 并发的动作可能不止一个：计数归零才收起进度条
+export function busy(on) {
+  busyCount = Math.max(0, busyCount + (on ? 1 : -1));
+  $("#globalBusy")?.classList.toggle("on", busyCount > 0);
+  $("#main")?.setAttribute("aria-busy", busyCount > 0 ? "true" : "false");
+}
 
 export async function copyText(text, label) {
-  try { await navigator.clipboard.writeText(text); toast((label || "内容") + " 已复制 ✓", "ok"); }
-  catch { toast("复制失败，请手动选择", true); }
+  /* 局域网 http 不是 secure context，navigator.clipboard 不存在——此前这里直接抛「复制失败」，
+     共享模式下队员的浏览器里所有「复制」按钮都是坏的（kb.js 的注释说有 execCommand 兜底，其实没有）。 */
+  let ok = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); ok = true; } catch { ok = false; }
+  }
+  if (!ok) {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:-1000px;left:-1000px;opacity:0";
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, ta.value.length);
+    try { ok = document.execCommand("copy"); } catch { ok = false; }
+    ta.remove();
+  }
+  toast(ok ? (label || "内容") + " 已复制 ✓" : "复制失败，请手动选择", ok ? "ok" : true);
 }
 
 /* ---------------- 模态框（带焦点圈闭 / Esc / 恢复焦点） ---------------- */
@@ -90,9 +108,10 @@ export function openModal(html) {
     'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
   );
   const focusFirst = () => {
-    const f = focusables();
-    if (f.length) { try { f[0].focus(); } catch (e) {} }
-    else { try { box.focus(); } catch (e) {} }
+    // R215：有输入框就聚焦第一个输入框，否则聚焦弹窗本身，且不滚动。此前一律聚焦第一个可聚焦元素——
+    // 「快捷键与协作」里那是底部的「关闭」按钮，弹窗一打开就滚到了底，标题被顶出视野
+    const field = box.querySelector("input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled])");
+    try { (field || box).focus({ preventScroll: true }); } catch (e) { try { box.focus(); } catch (e2) {} }
   };
   setTimeout(focusFirst, 20);
   if (_modalKeyHandler) document.removeEventListener("keydown", _modalKeyHandler);

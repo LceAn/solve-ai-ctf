@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import subprocess
@@ -269,6 +270,8 @@ def parse_response(platform: dict[str, Any], http_status: int, body: str) -> dic
         outcome, reason = "error", "network failure"
     elif http_status in submit.get("retryable_http_codes", list(RETRYABLE_DEFAULT)):
         outcome, reason = "retryable", f"HTTP {http_status}"
+    elif not 200 <= http_status < 300:
+        outcome, reason = "error", f"HTTP {http_status}"
     elif parsed is not None:
         success = submit.get("success", {})
         field = success.get("field", "data")
@@ -276,13 +279,26 @@ def parse_response(platform: dict[str, Any], http_status: int, body: str) -> dic
         found, value = nested_field(parsed, field)
         if found and value == expected:
             outcome, reason = "accepted", f"{field}={value!r}"
-        else:
+        elif found:
             outcome, reason = "rejected", f"HTTP {http_status} parsed response"
-    elif http_status == 200:
-        outcome, reason = "unknown", "HTTP 200 but response not parsed"
+        else:
+            outcome, reason = "unknown", "required result field missing"
     else:
-        outcome, reason = "rejected", f"HTTP {http_status}"
+        outcome, reason = "unknown", f"HTTP {http_status} but response not parsed"
     return {"http_status": http_status, "outcome": outcome, "reason": reason, "body_excerpt": body[:300]}
+
+
+def apply_receipt(comp_dir: Path, slug: str, cid: str, outcome: str, note: str = "") -> None:
+    """Transport failures leave the candidate eligible for retry. An ambiguous response needs review."""
+    if outcome in NON_BLOCKING_OUTCOMES:
+        return
+    status = {"accepted": "accepted", "rejected": "rejected"}.get(outcome, "submitted")
+    argv = [sys.executable, str(HERE / "case_manager.py"), "candidate",
+            str(comp_dir / "cases" / slug), cid, status]
+    if note:
+        argv.extend(["--note", note])
+    if subprocess.run(argv, check=False).returncode:
+        raise ValueError("receipt saved but updating candidate failed; check submissions.jsonl before retrying")
 
 
 def cmd_submit(args: argparse.Namespace) -> int:
@@ -292,7 +308,9 @@ def cmd_submit(args: argparse.Namespace) -> int:
     data = load_comp(args.comp_dir)
     entry = find_entry(data, args.challenge)
     platform = data.get("platform", {})
-    if args.live and platform.get("submission_mode") == "browser_ui":
+    local = platform.get("submission_mode") == "local_digest"
+    if args.live and (platform.get("submission_mode") == "browser_ui" or
+                      (platform.get("migration") or {}).get("status") == "archived"):
         print(
             "platform is browser-ui-only: complete the submission in the authenticated UI "
             "and use `submitter.py record` for the redacted receipt",
@@ -361,22 +379,31 @@ def cmd_submit(args: argparse.Namespace) -> int:
         print(f"rate limit: wait {rate['wait_seconds']:.1f}s since the last live submission", file=sys.stderr)
         return 2
 
-    token = resolve_token(data.get("platform", {}))
-    request = build_request(data, entry, args.flag, token)
+    if local:
+        expected = str((platform.get("answer_sha256") or {}).get(entry["slug"], "")).lower()
+        if len(expected) != 64 or not all(ch in "0123456789abcdef" for ch in expected):
+            raise ValueError("本题没有有效的本地判题摘要，请先配置正确答案的 SHA-256")
+        request = {"url": "local://judge/" + entry["slug"], "method": "LOCAL",
+                   "body": "<flag>", "headers": {}}
+    else:
+        token = resolve_token(platform)
+        request = build_request(data, entry, args.flag, token)
 
     record = {
         "time": utcnow(),
         "epoch": now,
         "challenge_slug": entry["slug"],
         "challenge_id": entry.get("platform_id", ""),
+        "candidate_id": args.candidate or "",
+        "judge": "local" if local else "platform",
         "flag_sha256": flag_hash,
         "source": args.source or "manual",
-        "note": args.note or "",
+        "note": (args.note or "").replace(args.flag, "<flag>"),
         "dry_run": not args.live,
         "team_id": getattr(args, "team_id", "") or os.environ.get("WB_TEAM", ""),
         "operator": getattr(args, "operator", "") or os.environ.get("WB_OPERATOR", ""),
         "request": {
-            "url": request["url"],
+            "url": request["url"].replace(args.flag, "<flag>"),
             "method": request["method"],
             "body": request["body"].replace(args.flag, "<flag>"),
             "headers": mask_headers(request["headers"]),
@@ -398,25 +425,28 @@ def cmd_submit(args: argparse.Namespace) -> int:
         print("use --live to send the real request")
         return 0
 
-    timeout = float(platform.get("submit", {}).get("timeout_seconds", 15))
-    opener = resolve_live_opener(platform, token)
-    http_status, body, error = send(request, timeout, opener)
-    response = parse_response(platform, http_status, body)
+    if local:
+        accepted = hmac.compare_digest(flag_hash, expected)
+        response = {"http_status": None, "outcome": "accepted" if accepted else "rejected",
+                    "reason": "本地摘要匹配" if accepted else "本地摘要不匹配", "body_excerpt": ""}
+    else:
+        timeout = float(platform.get("submit", {}).get("timeout_seconds", 15))
+        opener = resolve_live_opener(platform, token)
+        http_status, body, _ = send(request, timeout, opener)
+        response = parse_response(platform, http_status, body)
+        response["body_excerpt"] = body.replace(args.flag, "<flag>")[:300]
+        response["reason"] = response["reason"].replace(args.flag, "<flag>")
     record["response"] = response
     record["outcome"] = response["outcome"]
     append_submission(args.comp_dir, record)
     _post_submit_hooks(args.comp_dir, record)
 
     if args.update_case and args.candidate:
-        case_dir = args.comp_dir / "cases" / entry["slug"]
-        new_status = "accepted" if response["outcome"] == "accepted" else "submitted"
-        subprocess.run(
-            [sys.executable, str(HERE / "case_manager.py"), "candidate", str(case_dir), args.candidate, new_status],
-            check=False,
-        )
+        apply_receipt(args.comp_dir, entry["slug"], args.candidate, response["outcome"])
 
     print(json.dumps({
         "challenge": entry["slug"],
+        "judge": record["judge"],
         "outcome": response["outcome"],
         "reason": response["reason"],
         "http_status": response["http_status"],
@@ -461,9 +491,10 @@ def cmd_record(args: argparse.Namespace) -> int:
         "challenge_slug": entry["slug"],
         "challenge_id": entry.get("platform_id", ""),
         "candidate_id": args.candidate,
+        "judge": "browser",
         "flag_sha256": flag_hash,
         "source": args.source,
-        "note": args.note or "",
+        "note": (args.note or "").replace(candidate["value"], "<flag>"),
         "dry_run": False,
         "team_id": getattr(args, "team_id", "") or os.environ.get("WB_TEAM", ""),
         "operator": getattr(args, "operator", "") or os.environ.get("WB_OPERATOR", ""),
@@ -478,21 +509,15 @@ def cmd_record(args: argparse.Namespace) -> int:
             "http_status": None,
             "outcome": args.outcome,
             "reason": "authenticated browser UI receipt",
-            "body_excerpt": args.response_note[:300],
+            "body_excerpt": args.response_note.replace(candidate["value"], "<flag>")[:300],
         },
     }
     append_submission(args.comp_dir, record)
     _post_submit_hooks(args.comp_dir, record)
 
     if args.update_case:
-        case_dir = args.comp_dir / "cases" / entry["slug"]
-        new_status = "accepted" if args.outcome == "accepted" else "submitted"
-        subprocess.run(
-            [sys.executable, str(HERE / "case_manager.py"), "candidate",
-             str(case_dir), args.candidate, new_status,
-             "--note", f"{args.source}: {args.response_note[:200]}"],
-            check=False,
-        )
+        apply_receipt(args.comp_dir, entry["slug"], args.candidate, args.outcome,
+                      f"{args.source}: {record['response']['body_excerpt'][:200]}")
 
     print(json.dumps({
         "challenge": entry["slug"],

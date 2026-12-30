@@ -614,6 +614,11 @@ def competition_view(comp_dir: Path) -> dict:
             if p.is_file():
                 artifacts.append({"name": p.name, "size": p.stat().st_size})
 
+    if isinstance(cfg, dict) and isinstance(cfg.get("platform"), dict):
+        platform = cfg["platform"]
+        if "answer_sha256" in platform:
+            answers = platform.pop("answer_sha256")
+            platform["graded_slugs"] = sorted(answers) if isinstance(answers, dict) else []
     view = {
         "dir": comp_dir.name,
         "name": (cfg or {}).get("name") or comp_dir.name,

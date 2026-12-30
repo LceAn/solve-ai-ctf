@@ -106,9 +106,7 @@ export async function renderBoard2() {
       }
       lines.push("", "## 协作提示", "- GET /api/board 可获取本快照的结构化数据",
         "- POST /api/task/start 派发任务；GET /api/prompt 取题面", "- 候选 flag 用 case.candidate 登记，提交走 submit.dryrun → 人工放行");
-      navigator.clipboard.writeText(lines.join("\n")).then(
-        () => toast("协作快照已复制到剪贴板 ✓"),
-        () => toast("复制失败（浏览器权限）", true));
+      copyText(lines.join("\n"), "协作快照已复制到剪贴板 ✓");   // R215：统一走带兜底的复制（局域网 http 下可用）
       // R84：快照采样归档到事件流（协作态势可回溯）
       apiFetch("/api/action", { method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -176,7 +174,7 @@ export async function renderBoard2() {
           ? (a.status_display === "offline"
               ? `<span class="badge" style="--b-c:#64748b">离线</span>`
               : `<span class="badge" style="--b-c:#34d399">活跃</span>${(a.status_display || a.status) && a.status_display !== "idle"
-              ? `<div class="muted" style="font-size:10px;margin-top:2px">${esc(agentStatusLabel(a.status_display || a.status))}${a.current_slug ? " · " + esc(a.current_slug) : ""}</div>` : ""}`)
+              ? `<div class="muted" style="font-size:11px;margin-top:2px">${esc(agentStatusLabel(a.status_display || a.status))}${a.current_slug ? " · " + esc(a.current_slug) : ""}</div>` : ""}`)
           : (typeof a.last_seen_minutes === "number" && a.last_seen_minutes >= 0 && a.last_seen_minutes <= 60)
             ? `<span class="badge" style="--b-c:#d9a93f">空闲</span>`
             : `<span class="badge" style="--b-c:#94a3b8">离线</span>`;
@@ -192,9 +190,9 @@ export async function renderBoard2() {
         return `<tr style="${alive ? "" : "opacity:.4"}">
           <td style="white-space:nowrap">${tagOf(a)}</td>
           <td>${esc(a.label || a.name)}
-            ${a.label ? `<span class="muted mono" style="font-size:10px"> ${esc(a.name)}</span>` : ""}
-            <div class="muted" style="font-size:10.5px">${esc(a.note || "")}</div>
-            <div class="muted mono" style="font-size:10px">${esc(a.id)}</div></td>
+            ${a.label ? `<span class="muted mono" style="font-size:11px"> ${esc(a.name)}</span>` : ""}
+            <div class="muted" style="font-size:11px">${esc(a.note || "")}</div>
+            <div class="muted mono" style="font-size:11px">${esc(a.id)}</div></td>
           <td>${statusOf(a)}</td>
           <td>${a.capabilities?.length ? a.capabilities.map((cp) =>
               `<span class="badge" style="--b-c:#5d6c86">${esc(cp)}</span>`).join(" ") : "—"}</td>
@@ -215,7 +213,7 @@ export async function renderBoard2() {
             : `<span class="badge" style="--b-c:#e57373">已吊销</span>`}</td>
           <td class="muted" style="font-size:11px">${esc(fmtTime(lastSeen))}
             ${alive && typeof a.last_seen_minutes === "number" && a.last_seen_minutes >= 0
-              ? `<div style="font-size:10px;${a.last_seen_minutes > 30 ? "color:var(--red)" : ""}">${relTime(a.last_seen_minutes)}</div>` : ""}</td>
+              ? `<div style="font-size:11px;${a.last_seen_minutes > 30 ? "color:var(--red)" : ""}">${relTime(a.last_seen_minutes)}</div>` : ""}</td>
           <td style="white-space:nowrap">
             ${alive ? `<button class="small danger" data-gwrevoke="${esc(a.id)}" data-gwname="${esc(a.name)}">吊销</button>` : "—"}
           </td>
@@ -345,7 +343,7 @@ export async function renderBoard2() {
         <span class="ic" style="color:${c}">🤖</span>
         <b style="font-size:15px">${esc(a.agent)}</b>
         <span>${state} · ✓${a.done} ✗${a.failed}${a.slugs.length ? ` · ${a.slugs.length} 题` : ""}${a.gw_claims ? ` · 🔒${a.gw_claims}` : ""}</span>
-        <span class="muted" style="font-size:10.5px" title="${esc(a.slugs.join(", "))}">${esc((a.slugs.slice(0, 3).join(", ") + (a.slugs.length > 3 ? "…" : "")) || "—")}</span>
+        <span class="muted" style="font-size:11px" title="${esc(a.slugs.join(", "))}">${esc((a.slugs.slice(0, 3).join(", ") + (a.slugs.length > 3 ? "…" : "")) || "—")}</span>
       </div>`;
     }).join("") : `<p class="muted" style="margin:0">时间窗内没有求解任务 · 名册与认领在「👥 名册」页签</p>`;
     // R76：点卡过滤该 agent 的任务泳道（再点取消）
@@ -400,12 +398,12 @@ export async function renderBoard2() {
     const t = t0 + ((t1 - t0) * i) / 6;
     const gx = x(t);
     const label = new Date(t * 1000).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-    parts.push(`<line x1="${gx}" y1="${TOP - 8}" x2="${gx}" y2="${H - 8}" stroke="#1c2538" stroke-dasharray="2 5"/>`);
-    parts.push(`<text x="${gx}" y="${TOP - 14}" fill="#5d6a84" font-size="10" text-anchor="middle">${esc(label)}</text>`);
+    parts.push(`<line x1="${gx}" y1="${TOP - 8}" x2="${gx}" y2="${H - 8}" stroke="var(--border2)" stroke-dasharray="2 5"/>`);
+    parts.push(`<text x="${gx}" y="${TOP - 14}" fill="var(--muted2)" font-size="11" text-anchor="middle">${esc(label)}</text>`);
   }
   lanes.forEach((lane, li) => {
     const y = TOP + li * ROW;
-    parts.push(`<line x1="0" y1="${y + ROW - 8}" x2="${W}" y2="${y + ROW - 8}" stroke="#141c30"/>`);
+    parts.push(`<line x1="0" y1="${y + ROW - 8}" x2="${W}" y2="${y + ROW - 8}" stroke="var(--border)"/>`);
     // R73：泳道副标——题目带类别与事件数，任务带沙箱标记
     // R213：副标题里的状态此前是原始标识符（solved / submitted / blocked）
     const sub = lane.kind === "task"
@@ -413,8 +411,8 @@ export async function renderBoard2() {
       : `${esc(lane.category || "")} · ${(lane.events || []).length} 事件 · ${esc(statusLabel(lane.status || ""))}`;
     parts.push(`<g data-lane-slug="${esc(lane.kind === "challenge" ? lane.id : (lane.slug || lane.id))}"
       ${lane.kind === "challenge" ? `data-goto-chall="${esc(lane.id)}" style="cursor:pointer"` : ""}>`);
-    parts.push(`<text x="12" y="${y + 20}" fill="#e6edf3" font-size="12.5" font-weight="600">${esc(lane.label)}</text>`);
-    parts.push(`<text x="12" y="${y + 34}" fill="#8b949e" font-size="10.5">${sub}</text>`);
+    parts.push(`<text x="12" y="${y + 20}" fill="var(--fg)" font-size="12.5" font-weight="600">${esc(lane.label)}</text>`);
+    parts.push(`<text x="12" y="${y + 34}" fill="var(--muted2)" font-size="11">${sub}</text>`);
     if (lane.kind === "task") {
       const color = agentColor(lane.agent);
       const x1 = Math.max(x(lane.start), LBL), x2 = Math.min(x(lane.end || d.now), W - 20);
@@ -424,8 +422,8 @@ export async function renderBoard2() {
         <rect x="${x1}" y="${y + 10}" width="${Math.max(x2 - x1, 6)}" height="18" rx="9"
         fill="${running ? color : "#6e7681"}" opacity="${running ? 0.85 : 0.4}"/>
         <circle cx="${x1}" cy="${y + 19}" r="4" fill="${color}"/>
-        <text x="${x1 + 10}" y="${y + 23}" fill="#0d1117" font-size="10" font-weight="700">${esc(lane.agent || "")}</text>
-        ${running && lane.last_line ? `<text x="${Math.min(x1 + 14, W - 260)}" y="${y + 8}" fill="#8a94a8" font-size="9" font-family="monospace">${esc(lane.last_line)}</text>` : ""}
+        <text x="${x1 + 10}" y="${y + 23}" fill="#0d1117" font-size="11" font-weight="700">${esc(lane.agent || "")}</text>
+        ${running && lane.last_line ? `<text x="${Math.min(x1 + 14, W - 260)}" y="${y + 8}" fill="var(--muted2)" font-size="10.5" font-family="monospace">${esc(lane.last_line)}</text>` : ""}
         </g>`);
     } else {
       for (const ev of lane.events || []) {
@@ -738,17 +736,22 @@ async function renderGwShareGuest(host, info) {
       <div class="t">管理操作需要管理员登录</div>
       <div class="d">入网码、介入提示词、开关共享、注册/吊销 AI 只对管理员开放。
         在<b>运行工作台的那台电脑</b>上打开本页会自动登录；在其他电脑上请输入启动窗口里「令牌」一行的访问令牌。</div>
-      <div class="row" style="margin-top:8px">
-        <button class="small primary" id="gwLogin">🔑 输入访问令牌</button>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap">
+        <input id="gwLoginToken" type="password" autocomplete="off" spellcheck="false" aria-label="访问令牌"
+          placeholder="访问令牌（wb_ 开头）" style="flex:1 1 200px;min-width:0">
+        <button class="small primary" id="gwLogin">🔑 登录为管理员</button>
       </div>
       <div id="gwLoginErr" class="muted" style="margin-top:6px;font-size:11.5px">${esc(info?.error && !info._guestDenied ? info.error : "")}</div>
     </div></div>
   </div>`;
   host.querySelectorAll("[data-gwcopy]").forEach((b) => { b.onclick = () => copyText(b.dataset.gwcopy, "已复制 ✓"); });
   const lg = document.getElementById("gwLogin");
-  if (lg) lg.onclick = async () => {
-    const t = prompt("输入访问令牌（wb_ 开头，在服务器启动窗口的「令牌」一行）：");
-    if (!t) return;
+  // R215：令牌改在页内的输入框里填（回车或点按钮）。此前点按钮弹的是浏览器原生的 prompt()——
+  // 输入的内容看得见、没法粘贴后核对，也和 R214「不用浏览器弹窗要参数」不一致
+  const login = async () => {
+    const input = document.getElementById("gwLoginToken");
+    const t = (input?.value || "").trim();
+    if (!t) { toast("请输入访问令牌", true); input?.focus(); return; }
     lg.disabled = true;
     if (await loginWithToken(t)) {
       toast("已登录为管理员 ✓");
@@ -760,4 +763,8 @@ async function renderGwShareGuest(host, info) {
       lg.disabled = false;
     }
   };
+  if (lg) {
+    lg.onclick = login;
+    document.getElementById("gwLoginToken")?.addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
+  }
 }

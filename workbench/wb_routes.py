@@ -428,7 +428,7 @@ class RoutesMixin:
                 snap["agents_total"] = len(snap["agents"])
                 return self._json(snap)
             if route == "/api/about":
-                return self._json(about_payload())
+                return self._json(about_payload(lite=qs.get("lite") == "1"))
             if route == "/api" or route == "/api/":
                 return self._json(API_HELP)
             if route == "/api/help":
@@ -1450,7 +1450,7 @@ class RoutesMixin:
     _AGENT_ACTION_DENY = {
         "submit.live", "competition.init", "competition.remove_challenge", "competition.set_docs",
         "competition.set_mode", "competition.set_scoring", "competition.add_team", "competition.sync",
-        "selftest.run",
+        "selftest.run", "competition.local_judge",
     }
     _OBSERVER_POST_OK = {"/api/agent-gw/label", "/api/agent-gw/heartbeat"}
 
@@ -2138,6 +2138,7 @@ class RoutesMixin:
 
 
 _ABOUT_CACHE: dict = {"at": 0.0, "data": {}}
+_ABOUT_LITE_CACHE: dict = {"at": 0.0, "data": {}}
 
 
 def _git_field(*args: str, cwd: Path) -> str:
@@ -2174,11 +2175,16 @@ def _split_changelog(text: str) -> list[dict]:
     return sections
 
 
-def about_payload() -> dict:
-    """关于页数据：版本 / 构建信息 / 功能总览 / 运行现状 / 分版本更新记录。"""
+def about_payload(lite: bool = False) -> dict:
+    """关于页数据：版本 / 构建信息 / 功能总览 / 运行现状 / 分版本更新记录。
+
+    lite=True 只给版本与构建信息（R215）：左下角的版本号每次打开页面都要取一次，此前为此把整份
+    更新日志（原文加分版本，约 130 KB）、功能清单和一轮健康探测都算一遍再发下来。
+    """
     now = time.time()
-    if now - _ABOUT_CACHE["at"] < 60 and _ABOUT_CACHE["data"]:
-        return _ABOUT_CACHE["data"]
+    cache = _ABOUT_LITE_CACHE if lite else _ABOUT_CACHE
+    if now - cache["at"] < 60 and cache["data"]:
+        return cache["data"]
 
     root = Path(__file__).resolve().parents[1]
     # 版本号从 git tag 推导——最后一个 tag + 之后 commit 数；
@@ -2200,6 +2206,9 @@ def about_payload() -> dict:
         "tag": tag,
         "branch": _git_field("rev-parse", "--abbrev-ref", "HEAD", cwd=root),
     }
+    if lite:
+        cache.update({"at": now, "data": {"version": version, "build": build}})
+        return cache["data"]
 
     changelog = ""
     for cand in (_core.ROOT / "solve-ai-ctf" / "CHANGELOG.md",
@@ -2248,7 +2257,7 @@ def about_payload() -> dict:
             "题目工作区：概览（FLAG 常显）· 协作看板（分列 + 思维导图）· 假设阶梯 · 尝试（筛选/变体数）· 证据 · 排除 · Flag 历史 · 提示词 · 守则",
             "AI 看板：泳道时间线 / agent 名册与离线衰减 / 交接链 / 协作快照",
             "时间线（SSE 实时）/ 文件浏览 / 文档渲染 / 知识库检索与提示词生成",
-            "排行榜（个人/队伍）· 成就 · 资源库 · 环境页 · 系统概况"]},
+            "排行榜（个人/队伍）· 资源库 · 文档打包 · 环境页 · 系统概况"]},
         {"group": "🤖 多 AI 协作", "desc": "多个 AI 同时打同一场比赛，互不撞车、可交接",
          "items": [
             "自助入网（join-token）/ 固定编号 AI1..N / 自标签 / whoami 自检",

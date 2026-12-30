@@ -278,7 +278,7 @@ function renderRadarSvg(axes, skill, byCat) {
     axesSvg += `<line x1="${cx}" y1="${cy}" x2="${lx}" y2="${ly}" stroke="var(--border)" stroke-width="1" opacity="0.5"/>`;
     const anchor = Math.abs(x - cx) < 4 ? "middle" : (x > cx ? "start" : "end");
     axesSvg += `<text x="${x}" y="${y}" text-anchor="${anchor}" dominant-baseline="middle"
-      font-size="12" fill="var(--text)" opacity="0.85">${CAT_ICON[ax] || ""} ${esc(CAT_LABEL[ax] || ax)}</text>`;
+      font-size="12" fill="var(--muted)">${CAT_ICON[ax] || ""} ${esc(CAT_LABEL[ax] || ax)}</text>`;
   });
   // 数据多边形
   const dataPts = axes.map((ax, i) => {

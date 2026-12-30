@@ -87,7 +87,7 @@
     <div id="boardStats"></div>
     <div id="boardTools" class="board-tools" aria-label="题目筛选工具"></div>
     <div id="boardCategories" class="board-categories" aria-label="按题型筛选"></div>
-    <div id="boardGrid" role="group" aria-label="题目卡片列表"></div>
+    <div id="boardGrid" role="group" aria-label="题目列表"></div>
   </section>
 
   <!-- ② 流程看板：每道题所处环节 -->
@@ -174,10 +174,10 @@
       <div class="tasks-main">
         <div id="taskMeta" class="muted">选择左侧任务查看实时输出。</div>
         <div class="row" style="margin:0 0 6px;gap:8px;align-items:center">
-          <input id="taskOutSearch" placeholder="在输出中搜索…" style="flex:1;min-width:160px;padding:4px 8px">
+          <input id="taskOutSearch" placeholder="在输出中搜索…" style="flex:1;min-width:160px;padding:4px 8px" disabled>
           <label class="muted" style="white-space:nowrap;font-size:12px">
             <input type="checkbox" id="taskOutAutoScroll" checked> 自动滚动</label>
-          <button class="small" id="taskOutDownload" title="下载完整日志">⬇ 日志</button>
+          <button class="small" id="taskOutDownload" title="下载完整日志" disabled>⬇ 日志</button>
         </div>
         <pre id="taskOut"></pre>
       </div>
@@ -202,7 +202,7 @@
 
   <!-- ⑤ 文件 / 日志 -->
   <section id="view-files" class="view" aria-labelledby="view-files-title">
-    <div class="page-head"><div><h2 id="view-files-title">文件 / 日志</h2><p class="muted">case 工作区或比赛根目录的只读浏览</p></div></div>
+    <div class="page-head"><div><h2 id="view-files-title">文件 / 日志</h2><p class="muted">比赛目录或某个题目工作区的只读浏览：点目录逐层展开，点文件查看，右侧按钮下载</p></div></div>
     <div class="files-layout">
       <div class="files-side">
         <select id="fileCaseSelect" aria-label="选择 case 目录"></select>
@@ -217,10 +217,10 @@
 
   <!-- ⑥ 知识库 / 提示词 -->
   <section id="view-kb" class="view" aria-labelledby="view-kb-title">
-    <div class="page-head"><div><h2 id="view-kb-title">知识库</h2><p class="muted">kb_search 检索 references/*.md · Agent 提示词生成 · <span id="kbStats" class="muted">统计加载中…</span></p></div></div>
+    <div class="page-head"><div><h2 id="view-kb-title">知识库</h2><p class="muted">检索 CTF 参考资料 · 生成给 Agent 的提示词 · <span id="kbStats" class="muted">统计加载中…</span></p></div></div>
     <div class="cols">
       <div class="col-main">
-        <h3>知识库检索 <span class="muted">kb_search.py · references/*.md</span></h3>
+        <h3>知识库检索 <span class="muted">参考资料 references/ · 按关键词与类别</span></h3>
         <form id="kbForm" class="row">
           <input id="kbQuery" placeholder="例如：pwn 堆 利用 / crypto 格子 / triage 优先" required aria-label="检索关键词">
           <select id="kbCategory" aria-label="按类别筛选">
@@ -233,6 +233,7 @@
           </select>
           <button>检索</button>
         </form>
+        <div id="kbZero" class="kb-zero" hidden></div>
         <div id="kbResults"></div>
       </div>
       <div class="col-side">
@@ -270,13 +271,13 @@
     <div id="exportResult" class="export-result" hidden></div>
     <div class="files-layout">
       <div class="files-side">
-        <h3>比赛级 docs/*.md <button class="small" id="newWriteupBtn" title="新建 writeup（写入比赛 docs/ 目录）">＋ 新建</button></h3>
+        <h3>比赛文档 · docs/ <button class="small" id="newWriteupBtn" title="新建 writeup（写入比赛 docs/ 目录）">＋ 新建</button></h3>
         <div id="docList" class="tree"></div>
-        <h3>比赛级 artifacts</h3>
+        <h3>比赛附件 · artifacts/</h3>
         <div id="artifactList" class="tree"></div>
         <h3 id="caseDocsTitle">当前题目 WP / 复盘</h3>
         <div id="caseDocList" class="tree"></div>
-        <h3 id="caseArtifactsTitle">当前题目 artifacts / 日志</h3>
+        <h3 id="caseArtifactsTitle">当前题目附件 / 日志</h3>
         <div id="caseArtifactList" class="tree"></div>
       </div>
       <div class="files-main"><div id="docView" class="md"></div></div>
@@ -323,6 +324,10 @@
   </section>
 </main>
 </div>
+
+<!-- 动作执行期间的顶部进度条：样式一直都在（style.css 的 #globalBusy），元素此前从来没加过，
+     busy() 实际是空操作——点「登记为题目」「打包交付」后要等提示冒出来才知道有没有在动 -->
+<div id="globalBusy" aria-hidden="true"></div>
 
 <div id="modalMask" class="hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
   <div id="modalBox" tabindex="-1"></div>

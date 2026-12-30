@@ -74,6 +74,18 @@ export function sourceLabel(s) {
   return SOURCE_LABEL[v] || v;
 }
 
+/* 平台 / 抓题脚本写进来的难度是英文自由文本（Easy / Medium / Hard…）。页面上其余文字都是中文，
+   题目卡上「已解出  Hard」很扎眼；认得的译出来，认得的原样显示。 */
+const DIFFICULTY_LABEL = { easy: "简单", "very easy": "非常简单", beginner: "入门", medium: "中等",
+  "normal": "中等", intermediate: "中等", hard: "困难", "very hard": "非常困难", expert: "专家",
+  insane: "地狱", extreme: "极限" };
+
+/** 题目难度（competition.json 的 difficulty 字段）。 */
+export function difficultyLabel(s) {
+  const v = String(s || "").trim();
+  return DIFFICULTY_LABEL[v.toLowerCase()] || v;
+}
+
 function who(d) {
   return d.agent ? `[${d.agent}] ` : "";
 }

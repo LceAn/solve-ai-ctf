@@ -22,7 +22,30 @@ STATUSES = {"new", "triaged", "in_progress", "blocked", "candidate_found", "solv
 HYPOTHESIS_STATUSES = {"proposed", "running", "supported", "rejected", "parked"}
 OUTCOMES = {"success", "failure", "partial", "error"}
 CANDIDATE_STATUSES = {"unverified", "validated", "rejected", "submitted", "accepted"}
-FLAG_RE = re.compile(rb"(?i)(?:flag|hkcert|ctf)\{[^}\r\n]{1,256}\}")
+# Match whole competition names (DUCTF, picoCTF, …), never just the CTF suffix.
+FLAG_RE = re.compile(rb"(?i)(?<![a-z0-9])(?:flag|hkcert|[a-z0-9]{0,28}ctf)\{[^}\r\n]{1,256}\}")
+
+
+def scan_pattern(patterns: list[str]) -> re.Pattern[bytes]:
+    """Use only literal prefixes from challenge rules, never run an arbitrary regex over files."""
+    prefixes = set()
+    for rule in patterns or []:
+        match = re.match(r"(?:\(\?i\))?\^?([a-zA-Z][a-zA-Z0-9_-]{0,31})\\\{", str(rule))
+        if match:
+            prefixes.add(re.escape(match[1].encode("ascii")))
+    if not prefixes:
+        return FLAG_RE
+    return re.compile(rb"(?i)(?<![a-z0-9])(?:flag|hkcert|[a-z0-9]{0,28}ctf|"
+                      + b"|".join(sorted(prefixes)) + rb")\{[^}\r\n]{1,256}\}")
+
+
+def redact_case_text(text: str, case: dict) -> str:
+    """Hide exact candidate values even for custom formats and free-text notes."""
+    for value in sorted({str(c.get("value") or "") for c in case.get("candidates", [])}, key=len, reverse=True):
+        if value:
+            text = text.replace(value, "[已隐藏]")
+    pattern = scan_pattern(case.get("challenge", {}).get("flag_patterns", []))
+    return pattern.sub(b"[redacted]", text.encode("utf-8")).decode("utf-8")
 
 
 def utcnow() -> str:
@@ -259,7 +282,7 @@ def candidate_files(root: Path) -> Iterable[Path]:
             yield path
 
 
-def scan_file(path: Path, max_bytes: int) -> set[str]:
+def scan_file(path: Path, max_bytes: int, pattern: re.Pattern[bytes] = FLAG_RE) -> set[str]:
     found: set[str] = set()
     try:
         with path.open("rb") as handle:
@@ -270,8 +293,9 @@ def scan_file(path: Path, max_bytes: int) -> set[str]:
                 if not chunk:
                     break
                 data = carry + chunk
-                for match in FLAG_RE.findall(data):
-                    found.add(match.decode("utf-8", errors="replace"))
+                for match in pattern.finditer(data):
+                    if match.end() > len(carry):
+                        found.add(match[0].decode("utf-8", errors="replace"))
                 carry = data[-512:]
                 remaining -= len(chunk)
     except (OSError, PermissionError):
@@ -283,12 +307,15 @@ def cmd_scan_flags(args: argparse.Namespace) -> int:
     case = load_case(args.case_dir)
     root = args.search_root.resolve()
     results: list[tuple[str, str]] = []
+    pattern = scan_pattern(case["challenge"].get("flag_patterns", []))
     for path in candidate_files(root):
-        for value in sorted(scan_file(path, args.max_bytes)):
+        for value in sorted(scan_file(path, args.max_bytes, pattern)):
             results.append((value, str(path)))
     existing = {(item["value"], item["source"]) for item in case["candidates"]}
+    added = 0
     for value, source in results:
-        print(f"{value}\t{source}")
+        if not args.redact:
+            print(f"{value}\t{source}")
         if args.store and (value, source) not in existing:
             candidate = {
                 "id": next_id(case["candidates"], "C"),
@@ -300,10 +327,13 @@ def cmd_scan_flags(args: argparse.Namespace) -> int:
             }
             case["candidates"].append(candidate)
             existing.add((value, source))
-    if args.store and results:
-        if case["status"] not in {"solved", "submitted", "closed"}:
+            added += 1
+    if args.redact:
+        print(f"扫描命中 {len(results)} 项，新增 {added} 个候选")
+    if added:
+        if case["status"] in {"new", "triaged", "in_progress"}:
             case["status"] = "candidate_found"
-        event(case, "flag_scan", {"root": str(root), "candidate_count": len(results)}, args.case_dir)
+        event(case, "flag_scan", {"root": str(root), "candidate_count": added}, args.case_dir)
         atomic_write(case_path(args.case_dir), case)
     return 0 if results else 1
 
@@ -324,6 +354,11 @@ def cmd_candidate(args: argparse.Namespace) -> int:
         case["status"] = "submitted"
     elif args.status == "accepted":
         case["status"] = "submitted"
+    elif args.status == "rejected" and case["status"] in {"solved", "submitted", "candidate_found"}:
+        remaining = {c["status"] for c in case["candidates"]}
+        if not remaining.intersection({"accepted", "submitted"}):
+            case["status"] = ("solved" if "validated" in remaining else
+                              "candidate_found" if "unverified" in remaining else "in_progress")
     event(case, "candidate_status_changed", {"candidate_id": args.candidate_id, "old": old, "new": args.status}, args.case_dir)
     atomic_write(case_path(args.case_dir), case)
     print(f"{args.candidate_id}: {old} -> {args.status}")
@@ -414,7 +449,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
     lines += ["", "## Recent attempts", ""]
     for item in case["attempts"][-10:]:
         lines.append(f"- `{item['id']}` `{item['hypothesis_id']}` {item['outcome']}: {item['action']}")
-    output = "\n".join(lines)
+    output = redact_case_text("\n".join(lines), case)
     if args.output:
         args.output.write_text(output + "\n", encoding="utf-8")
     print(output)
@@ -547,6 +582,7 @@ def parser() -> argparse.ArgumentParser:
     status.set_defaults(func=cmd_status)
 
     scan = sub.add_parser("scan-flags")
+    scan.add_argument("--redact", action="store_true", help="仅输出数量，避免候选值进入日志")
     scan.add_argument("case_dir", type=Path)
     scan.add_argument("search_root", type=Path)
     scan.add_argument("--store", action="store_true")

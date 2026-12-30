@@ -144,6 +144,12 @@ def act_competition_sync(params: dict) -> dict:
     return result
 
 
+@action("competition.local_judge", required=["slug", "sha256"])
+def act_local_judge(params: dict) -> dict:
+    return run_script([_core.SCRIPTS_DIR / "competition.py", "local-judge", comp_dir_of(params),
+                       _require(params, "slug"), "--sha256", _require(params, "sha256")])
+
+
 @action("competition.set_docs")
 def act_competition_set_docs(params: dict) -> dict:
     """R43-F2：设置比赛本地文档路径（外部目录只读浏览）。"""
@@ -456,10 +462,13 @@ def act_scan_flags(params: dict) -> dict:
     root = safe_join(comp, _require(params, "search_root"))
     if not root or not root.exists():
         raise ValueError("search_root not found inside competition dir")
-    argv = [_core.SCRIPTS_DIR / "case_manager.py", "scan-flags", case, root]
+    argv = [_core.SCRIPTS_DIR / "case_manager.py", "scan-flags", case, root, "--redact"]
     if params.get("store"):
         argv += ["--store"]
-    return run_script(argv, timeout=300)
+    result = run_script(argv, timeout=300)
+    if result.get("exit") == 1 and "扫描命中 0 项" in result.get("stdout", ""):
+        result["exit"] = 0
+    return result
 
 
 @action("case.candidate", required=["case_dir", "candidate_id", "candidate_status"])
@@ -571,6 +580,7 @@ def _submit(params: dict, live: bool) -> dict:
 
 
 def _writeup_case(params: dict) -> dict:
+    from case_manager import redact_case_text
     comp, case = case_dir_of(params)
     case_data = read_json(case / "case.json", {})
     ch = case_data.get("challenge", {})
@@ -579,12 +589,17 @@ def _writeup_case(params: dict) -> dict:
     lines = [
         f"# {ch.get('name', case.name)} Writeup（草稿）", "",
         f"- **类别**：{ch.get('category', '?')}　**分值**：{ch.get('points', '?')}　**难度**：{ch.get('difficulty', '?')}",
-        f"- **case**：`{case}`",
+        f"- 题目目录为 `{case.name}`。",
     ]
     if ch.get("description"):
         lines += ["", "## 题面", "", "> " + str(ch["description"]).replace("\n", "\n> ")]
     if final:
-        lines += ["", "## Flag", "", "```text", *[c.get("value", "") for c in final], "```"]
+        labels = {"accepted": "已接受", "submitted": "待确认", "validated": "格式校验通过"}
+        lines += ["", "## 候选与判题", ""]
+        lines += [f"- {c.get('id')} · {labels[c['status']]}（答案已隐藏）" for c in final]
+        platform = (read_json(comp / "competition.json", {}) or {}).get("platform") or {}
+        if platform.get("submission_mode") == "local_digest":
+            lines.append("- 本机按标准答案摘要判题，未向原站发送答案。")
     hyps = case_data.get("hypotheses", [])
     if hyps:
         lines += ["", "## 假设阶梯回顾", "",
@@ -611,8 +626,10 @@ def _writeup_case(params: dict) -> dict:
               "> 复盘完成后把要点经 kb_search 可检索的标签写入 docs/。"]
     target = case / ("WRITEUP.md" if not (case / "WRITEUP.md").exists()
                      else "WRITEUP-draft.md")
-    target.write_text("\n".join(lines), encoding="utf-8")
-    return {"exit": 0, "stdout": f"written: {target.name}", "stderr": ""}
+    content = redact_case_text("\n".join(lines), case_data)
+    with target.open("w", encoding="utf-8") as fh:
+        fh.write(content)
+    return {"exit": 0, "stdout": f"written: {target.name}", "stderr": "", "file": target.name}
 
 
 @action("selftest.run")

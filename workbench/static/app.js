@@ -8,7 +8,7 @@ import { api, apiFetch, authHeaders, isAdmin, post } from "./api.js";
 import { $, $$, esc, toast, busy, openModal, closeModal, copyText } from "./ui.js";
 import { mdRender } from "./md.js";
 import { startEventStream, stopEventStream } from "./sse.js";
-import { renderBoard } from "./views/board.js";
+import { renderBoard, returnToChallenge } from "./views/board.js";
 import { renderPipeline } from "./views/pipeline.js";
 import { renderDetail, updateCatSubnav } from "./views/detail.js";
 import { renderFlags } from "./views/flags.js";
@@ -191,6 +191,7 @@ export function setTab(name) {
   });
   $$(".view").forEach((v) => v.classList.toggle("on", v.id === "view-" + name));
   localStorage.setItem("wb.tab", name);
+  updateTitle();
   // R169：事件流常开——wb-event 总线服务全部视图（总览/流程/AI 看板/时间线），
   // 不再随页启停（R157 重构丢了 startEventStream 调用，总线一直是死的）。
   if (name !== "tasks") clearTimeout(TaskUI.timer);
@@ -198,6 +199,7 @@ export function setTab(name) {
   // R202 removed
   renderCurrent();
   if (previousTab !== name) $("#main").scrollTop = 0;
+  if (previousTab === "detail" && name === "board") returnToChallenge();
   // 视图切换淡入动效
   const view = $("#view-" + name);
   if (view && view.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -373,9 +375,10 @@ async function boot() {
   const sel = $("#compSelect");
   sel.innerHTML = compSelectHtml(competitions, esc);
   // R203：左下角版本号（来自 /api/about，与服务端一致）
+  // R215：只要版本号就用轻量接口——完整的那份带着整份更新日志（约 130 KB），打开「关于」时才需要
   const aboutBtn = document.getElementById("footAbout");
   if (aboutBtn) aboutBtn.onclick = () => showAboutModal();
-  api("/api/about").then((d) => {
+  api("/api/about?lite=1").then((d) => {
     const el = document.getElementById("footVersion");
     if (el && d.version) el.textContent = d.version;
   }).catch(() => {});
@@ -390,11 +393,14 @@ async function boot() {
   if (initial) sel.value = initial;
   sel.onchange = async () => {
     if (sel.value === "__new__") { openNewCompModal(); sel.value = S.dir || competitions[0]?.dir || ""; return; }
-    S.dir = sel.value;
+    const dir = sel.value;
+    S.dir = dir;
     localStorage.setItem("wb.dir", S.dir);
-    S.slug = null; S.caseData = null;
+    S.slug = null; S.caseData = null; S.caseDir = null;
     await loadCompetition();
+    if (dir !== S.dir) return;
     renderCurrent();
+    $("#main").scrollTop = 0;
     stopEventStream(); startEventStream();   // R169：换比赛重订事件流（URL 绑定 dir）
   };
   S.dir = sel.value || null;
@@ -509,21 +515,28 @@ async function boot() {
 
 export async function loadCompetition() {
   if (!S.dir) { S.comp = null; return; }
-  S.comp = await api("/api/competition?dir=" + encodeURIComponent(S.dir));
+  const dir = S.dir;
+  const comp = await api("/api/competition?dir=" + encodeURIComponent(dir));
+  if (dir !== S.dir) return;
+  S.comp = comp;
   S.syncAt = new Date();
   // R23 audit: trusted（客户端时钟，非平台数据）
   $("#syncInfo").innerHTML = `<span class="live-dot"></span>已同步 ${S.syncAt.toLocaleTimeString()}`;
+  updateTitle();
   updateCatSubnav();
 }
 
 export async function loadCase(slug, quiet = false) {
+  const dir = S.dir;
   const ch = S.comp.challenges.find((c) => c.slug === slug);
   if (!ch) return;
   S.slug = slug;
   S.caseDir = (ch.case_dir || "cases/" + slug);
   try {
-    S.caseData = await api(`/api/case?dir=${encodeURIComponent(S.dir)}&case_dir=${encodeURIComponent(S.caseDir)}`);
+    const data = await api(`/api/case?dir=${encodeURIComponent(dir)}&case_dir=${encodeURIComponent(S.caseDir)}`);
+    if (dir === S.dir && slug === S.slug) S.caseData = data;
   } catch (e) {
+    if (dir !== S.dir || slug !== S.slug) return;
     S.caseData = null;
     if (!quiet) toast("case.json 不存在（尚未初始化该 case）", true);
   }
@@ -620,10 +633,39 @@ export async function doAction(action, params, opts = {}) {
     renderCurrent();
     if (opts.showOutput !== false) S.result = res;
   } else {
-    toast(`${action} 失败：${res.error || "exit=" + res.exit}`, true);
+    // R215：失败提示也用人话（此前成功是「假设已登记 ✓」、失败却是「case.hypothesis 失败：…」）
+    toast(`${ACTION_LABELS[action] || action} 失败：${res.error || "exit=" + res.exit}`, true);
     S.result = res;
   }
   return res;
+}
+
+/* R215：表格一律包进一层可横向滚动的容器。窄屏上表格不再把整个页面撑宽——连接监控在 390 宽下主体
+   横向溢出 296px，右边几列要拖着整页左右滑才看得到；现在只有表格自己那一块横向滚动。
+   各视图是用 innerHTML 整段重绘的，所以盯着 #main 的变动，新出现的表格顺手包上。 */
+function wrapTables(scope) {
+  scope.querySelectorAll("table").forEach((t) => {
+    if (t.closest(".table-wrap")) return;
+    const cols = (t.tHead?.rows[0]?.cells.length) || (t.rows[0]?.cells.length) || 0;
+    const wrap = document.createElement("div");
+    wrap.className = cols >= 5 ? "table-wrap table-wide" : "table-wrap";
+    t.before(wrap);
+    wrap.append(t);
+  });
+}
+new window.MutationObserver((muts) => {
+  for (const m of muts) {
+    m.addedNodes.forEach((n) => {
+      if (n.nodeType !== 1) return;
+      wrapTables(n.matches("table") ? n.parentElement : n);
+    });
+  }
+}).observe($("#main"), { childList: true, subtree: true });
+
+/* R215：浏览器标签页标题跟着当前页面和比赛走——开了好几个工作台标签页时分得清哪个是哪个 */
+function updateTitle() {
+  const page = $("#currentPage")?.textContent || "工作台";
+  document.title = S.dir ? `${page} · ${S.dir} — CTF Workbench` : `${page} — CTF Workbench`;
 }
 
 /* ---------------- 快捷键与帮助 ---------------- */

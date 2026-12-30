@@ -9,7 +9,7 @@ import { imageBadge, dockerStateLabel } from "./env.js";
 // R214：假设 / 尝试 / 候选 / 证据 / 提交结果的词表也取自 events.js——此前这几个页签直接显示
 //       rejected、success、validated、observation 这类内部标识符
 import { evLabel, caseStatusLabel, outcomeLabel, candLabel, evidenceKindLabel, submissionLabel,
-  sourceLabel } from "../events.js";
+  sourceLabel, difficultyLabel } from "../events.js";
 import { doAction, loadCase, loadCompetition, refreshCase, setTab } from "../app.js";
 
 export const DETAIL_TABS = [
@@ -177,7 +177,7 @@ export async function renderDetail() {
             <div style="flex:1;min-width:0">
               <div style="font-weight:600">${esc(c.name)}
                 <span class="badge" style="--b-c:${catColor(c.category)};margin-left:8px">${esc(c.category || "misc")}</span></div>
-              <div class="muted">${c.points ?? "?"} 分 · ${esc(c.difficulty || "?")} ·
+              <div class="muted">${c.points ?? "?"} 分 · ${esc(difficultyLabel(c.difficulty) || "?")} ·
                 假设 ${c.case?.hypotheses ?? 0} · 尝试 ${c.case?.attempts ?? 0} ·
                 候选 ${c.case?.candidates?.length ?? 0}</div>
             </div>
@@ -232,7 +232,7 @@ export async function renderDetail() {
       <div class="challenge-identity">
         <div><span class="challenge-kicker">${esc((c.category || "misc").toUpperCase())}</span>
           <h3>${esc(c.name)}</h3>
-          <div class="challenge-meta">${esc(c.slug)} · ${c.points ?? "?"} 分${c.difficulty ? ` · ${esc(c.difficulty)}` : ""}${parts.size
+          <div class="challenge-meta">${esc(c.slug)} · ${c.points ?? "?"} 分${c.difficulty ? ` · ${esc(difficultyLabel(c.difficulty))}` : ""}${parts.size
             ? ` · ${parts.size} 位参与者` : ""}</div>
         </div>
         <span class="badge" style="--b-c:${statusColor(status || "new")}">${esc(statusLabel(status || "new"))}</span>
@@ -265,8 +265,11 @@ export async function renderDetail() {
 
   S.dtab = localStorage.getItem("wb.dtab") || "overview";
   // R48-F4：子页签收合——核心 4 常驻，其余收进「更多 ▾」，⇥全部/⇤收起持久化
+  // R215：没表达过偏好时，宽屏（≥1400）默认全部展开——一行放得下全部页签，却把协作看板 / 证据 /
+  // 排除 / 环境 / 提示词 / 守则 6 个藏进「更多」；窄屏才收起。点过 ⇥ / ⇤ 的仍按用户的选择来
   const CORE_STABS = ["overview", "hypo", "attempt", "cands"];
-  const stabsExpanded = localStorage.getItem("wb.stabsExpanded") === "1";
+  const stabsPref = localStorage.getItem("wb.stabsExpanded");
+  const stabsExpanded = stabsPref === null ? window.innerWidth >= 1400 : stabsPref === "1";
   const visibleTabs = stabsExpanded ? DETAIL_TABS
     : DETAIL_TABS.filter(([id]) => CORE_STABS.includes(id) || id === S.dtab);
   const hiddenCount = DETAIL_TABS.length - visibleTabs.length;
@@ -435,12 +438,12 @@ export async function dOverview(c, k) {
       </div>
       <div class="col-side">
         <div class="panel"><h3>最近动态 <span class="muted">${(k?.events || []).length} 条</span></h3>
-          <div class="tl">${evs.map((e) => `<div class="tl-item">
+          <div class="tl tl-mini">${evs.map((e) => `<div class="tl-item">
             <span class="tl-time">${esc(fmtTime(e.time).slice(5, 16))}</span>
             <span class="tl-kind">${esc(evLabel(e))}</span></div>`).join("")
             || "<p class='muted'>暂无事件。</p>"}</div>
           ${(k?.events || []).length > 6 ? `<details><summary class="muted">查看全部 ${k.events.length} 条</summary>
-            <div class="tl" style="margin-top:8px">${k.events.slice(0, -6).reverse().map((e) => `<div class="tl-item">
+            <div class="tl tl-mini" style="margin-top:8px">${k.events.slice(0, -6).reverse().map((e) => `<div class="tl-item">
               <span class="tl-time">${esc(fmtTime(e.time).slice(5, 16))}</span>
               <span class="tl-kind">${esc(evLabel(e))}</span></div>`).join("")}</div></details>` : ""}
         </div>
@@ -719,7 +722,7 @@ export function dCollab(c, k) {
           <div class="cc-item">
             <span class="badge b-${esc(a.outcome)}">${esc(outcomeLabel(a.outcome))}</span>
             <span class="cc-txt">${esc((a.action || "").slice(0, 80))}</span>
-            <span class="muted" style="font-size:10.5px">${esc(fmtTime(a.time).slice(11, 16))}</span>
+            <span class="muted" style="font-size:11px">${esc(fmtTime(a.time).slice(11, 16))}</span>
           </div>`).join("")}</div>` : `<div class="cc-empty">暂无尝试记录</div>`}
         ${lastEvs.length ? `<div class="cc-evs">${lastEvs.map((e) => `
           <div class="cc-item ev"><span class="cc-txt">💡 ${esc((e.claim || "").slice(0, 60))}</span></div>`).join("")}</div>` : ""}
@@ -745,7 +748,7 @@ export function dCollab(c, k) {
         <span>尝试 <b>${atts.length}</b></span>
         <span>证据 <b>${evs.length}</b></span>
         <span>交接 <b>${(collab.handoffs || []).length}</b> 次</span>
-        ${claimTag ? `<span>当前认领：<b style="color:${agentColorOf(claimTag)}">${esc(claimTag)} ${esc(nameOf(claimTag))}</b></span>` : '<span class="muted">当前无人认领</span>'}
+        ${claimTag ? `<span>当前认领：<b style="color:color-mix(in srgb, ${agentColorOf(claimTag)} var(--badge-tint), var(--fg))">${esc(claimTag)} ${esc(nameOf(claimTag))}</b></span>` : '<span class="muted">当前无人认领</span>'}
       </div>
       ${(collab.handoffs || []).length ? `<details style="margin:8px 0 0"><summary class="muted">交接链（${collab.handoffs.length}）</summary>
         <div class="tl" style="margin-top:8px">${collab.handoffs.slice(0, 5).map((h) => `
@@ -851,13 +854,13 @@ function mindmapHtml(c, k, lanes, tags, claimTag) {
   const titleY = H / 2;
   let s = "";
   // 题目节点（左侧）
-  s += `<rect x="18" y="${titleY - 34}" width="140" height="68" rx="10" fill="#161b22"
+  s += `<rect x="18" y="${titleY - 34}" width="140" height="68" rx="10" fill="var(--bg3)"
     stroke="var(--accent)" stroke-width="2"/>`;
   s += `<text x="88" y="${titleY - 10}" text-anchor="middle" fill="var(--accent)" font-size="12"
     font-weight="bold">${esc((c.name || "").slice(0, 12))}</text>`;
-  s += `<text x="88" y="${titleY + 8}" text-anchor="middle" fill="#8b96a8" font-size="9">
+  s += `<text x="88" y="${titleY + 8}" text-anchor="middle" fill="var(--muted2)" font-size="10">
     ${esc(c.category || "")} · ${esc(statusLabel(c.case?.status || "new"))}</text>`;
-  s += `<text x="88" y="${titleY + 22}" text-anchor="middle" fill="#8b96a8" font-size="8">
+  s += `<text x="88" y="${titleY + 22}" text-anchor="middle" fill="var(--muted2)" font-size="9.5">
     ${tags.filter((t) => t).length} 条路线 · ${atts.length} 次尝试</text>`;
   const candOk = cands.filter((x) => ["validated", "submitted", "accepted"].includes(x.status));
   if (candOk.length) s += `<text x="88" y="${titleY - 24}" text-anchor="middle" font-size="11">🚩</text>`;
@@ -865,18 +868,21 @@ function mindmapHtml(c, k, lanes, tags, claimTag) {
   tags.forEach((t, i) => {
     const y = topY + 30 + i * branchGap;
     const col = t ? agentColorOf(t) : "#64748b";
+    // R215：执行者颜色是照深色底挑的中间色，直接当文字色在亮色主题下只有 2.6–3.3——文字混入前景色（与徽章同一比例）
+    const colText = `color-mix(in srgb, ${col} var(--badge-tint), var(--fg))`;
+    const OUT_TEXT = { success: "var(--green)", failure: "var(--red)", partial: "var(--yellow)", error: "var(--muted2)" };
     const L = lanes[t] || { atts: [], evs: [], hyps: [] };
     s += `<path d="M158,${titleY} C176,${titleY} 176,${(titleY + y) / 2} ${leftX - 26},${y - 14}
       L${leftX},${y}" fill="none" stroke="${col}" stroke-opacity="0.25" stroke-width="1.6"/>`;
-    s += `<text x="${leftX - 8}" y="${y - 8}" text-anchor="end" fill="${col}" font-size="11"
+    s += `<text x="${leftX - 8}" y="${y - 8}" text-anchor="end" fill="${colText}" font-size="11.5"
       font-weight="bold">${esc(t || "未标记")}</text>`;
     if (L.hyps.length) {
       const h0 = L.hyps[L.hyps.length - 1];
-      s += `<text x="${leftX - 8}" y="${y + 5}" text-anchor="end" fill="#8b96a8" font-size="8.5">
+      s += `<text x="${leftX - 8}" y="${y + 5}" text-anchor="end" fill="var(--muted2)" font-size="9.5">
         ${esc((h0.title || "").slice(0, 16))}</text>`;
     }
     if (claimTag && t === claimTag) s += `<text x="${leftX - 8}" y="${y + 17}" text-anchor="end"
-      fill="#fbbf24" font-size="8">🔓 解题中</text>`;
+      fill="var(--yellow)" font-size="9.5">🔓 解题中</text>`;
     s += `<line x1="${leftX}" y1="${y}" x2="${Math.max(leftX + L.atts.length * stepX, leftX + 56)}"
       y2="${y}" stroke="${col}" stroke-opacity="0.18" stroke-width="2"/>`;
     // 尝试节点
@@ -893,10 +899,10 @@ function mindmapHtml(c, k, lanes, tags, claimTag) {
       mmTips.push({ agent: t, col, a });
       s += `<circle cx="${x}" cy="${y}" r="${r}" fill="${oc}" data-tip="${mmTips.length - 1}"
         fill-opacity="${a.outcome === "failure" ? 0.35 : 0.9}"
-        ${isBT ? 'stroke="#bc8cff" stroke-width="2.5"' : ""}></circle>`;
-      s += `<text x="${x}" y="${y - r - 6}" text-anchor="middle" fill="${oc}" font-size="8">
+        ${isBT ? 'stroke="var(--purple)" stroke-width="2.5"' : ""}></circle>`;
+      s += `<text x="${x}" y="${y - r - 6}" text-anchor="middle" fill="${OUT_TEXT[a.outcome] || "var(--muted2)"}" font-size="9.5">
         ${esc((a.action || "").slice(0, 14))}</text>`;
-      s += `<text x="${x}" y="${y + r + 12}" text-anchor="middle" fill="#8b96a8" font-size="7.5">
+      s += `<text x="${x}" y="${y + r + 12}" text-anchor="middle" fill="var(--muted2)" font-size="9">
         ${esc(fmtTime(a.time).slice(11, 16))}</text>`;
       if (isLastSuccess) s += `<text x="${x}" y="${y - r - 17}" text-anchor="middle" font-size="11">🚩</text>`;
       else if (isBT) s += `<text x="${x}" y="${y - r - 17}" text-anchor="middle" font-size="9">⚡</text>`;
@@ -904,8 +910,8 @@ function mindmapHtml(c, k, lanes, tags, claimTag) {
       else if (a.outcome === "failure") s += `<text x="${x}" y="${y - r - 16}" text-anchor="middle" font-size="8">✗</text>`;
       // 跨枝影响虚线：突破节点 → 时间轴后续（向右贯穿提示）
       if (isBT) s += `<line x1="${x + r + 4}" y1="${y}" x2="${W - 24}" y2="${y}"
-        stroke="#bc8cff" stroke-width="1.2" stroke-dasharray="5 5" stroke-opacity="0.45"/>
-        <text x="${W - 24}" y="${y - 5}" text-anchor="end" fill="#bc8cff" font-size="7.5" opacity="0.8">⚡ 突破 · 影响后续</text>`;
+        stroke="var(--purple)" stroke-width="1.2" stroke-dasharray="5 5" stroke-opacity="0.45"/>
+        <text x="${W - 24}" y="${y - 5}" text-anchor="end" fill="var(--purple)" font-size="9" opacity="0.9">⚡ 突破 · 影响后续</text>`;
     });
     // 证据 💡 徽标（枝尾）
     if (evAgents.has(t)) s += `<text x="${leftX + 26 + L.atts.length * stepX}" y="${y + 4}"
@@ -1240,8 +1246,7 @@ export async function dPrompt(c, k) {
   };
   $("#pGen").onclick = gen;
   $("#pCopy").onclick = async () => {
-    try { await navigator.clipboard.writeText($("#promptOut").textContent); toast("已复制 ✓"); }
-    catch { toast("复制失败，请手动选择", true); }
+    copyText($("#promptOut").textContent, "提示词");   // R215：统一走 ui.copyText（局域网 http 下有兜底）
   };
   gen();
 }

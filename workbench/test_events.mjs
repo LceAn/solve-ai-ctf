@@ -8,7 +8,7 @@ import assert from "node:assert";
 import { test } from "node:test";
 
 import { agentStatusLabel, candLabel, caseStatusLabel, evDetail, evKindLabel, evLabel, outcomeLabel,
-  evidenceKindLabel, submissionLabel, sourceLabel } from "./static/events.js";
+  evidenceKindLabel, submissionLabel, sourceLabel, difficultyLabel } from "./static/events.js";
 
 test("every event kind the backend writes has a Chinese short name", () => {
   // 取自 case_manager.py / competition.py / achievements.py 实际写入的 kind
@@ -98,4 +98,17 @@ test("R214 events appended from the ops page are named and show their text", () 
   }
   assert.equal(evLabel({ kind: "manual_note", detail: { text: "平台开赛延后一小时" } }),
     "手动备注 平台开赛延后一小时");
+});
+
+test("R215 difficulty words from the platform are translated; anything else passes through", () => {
+  // 题目卡此前是「已解出  Hard」——整页中文里夹一个英文词
+  assert.equal(difficultyLabel("Easy"), "简单");
+  assert.equal(difficultyLabel("Medium"), "中等");
+  assert.equal(difficultyLabel("Hard"), "困难");
+  assert.equal(difficultyLabel(" hard "), "困难");
+  // 自己填的星级 / 中文难度不是英文词，原样显示
+  assert.equal(difficultyLabel("★☆☆☆☆"), "★☆☆☆☆");
+  assert.equal(difficultyLabel("困难"), "困难");
+  assert.equal(difficultyLabel(""), "");
+  assert.equal(difficultyLabel(undefined), "");
 });

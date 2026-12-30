@@ -3488,6 +3488,89 @@ def main() -> int:
         check("R214 no request failed at the connection layer in the whole run",
               not NETWORK_FAILURES, "; ".join(NETWORK_FAILURES[:4]))
 
+        # R215：第三遍逐页检视（布局 + 壳层 + 功能）。行为在浏览器里实测过（亮 / 暗主题、1440–390 宽），
+        # 这里守住所依赖的代码不被改回去
+        print("== R215：对比度与字号 / 窄屏表格 / 壳层 / 页面功能 ==")
+        st, lite = http_get(port, "/api/about?lite=1")
+        st2, full = http_get(port, "/api/about")
+        check("R215 about?lite=1 gives the footer version without shipping the whole changelog",
+              st == 200 and st2 == 200 and lite.get("version") == full.get("version")
+              and "changelog" not in lite and "features" not in lite and "build" in lite,
+              f"lite keys={sorted(lite)} full keys={sorted(full)[:8]}")
+        static_files = {p.relative_to(HERE).as_posix(): p.read_text(encoding="utf-8")
+                        for p in (HERE / "static").glob("*") if p.suffix in (".css", ".html")}
+        css_all = static_files["static/style.css"] + static_files["static/workspace.css"]
+        css_code = re.sub(r"/\*.*?\*/", "", css_all, flags=re.S)
+        index_src = static_files["static/index.html"]
+        small_fonts = re.findall(r"font(?:-size)?:\s*(?:9(?:\.\d+)?|10(?:\.\d+)?)px", css_code)
+        check("R215 no information text is smaller than 11px (only the decorative brand subtitle may be 9px)",
+              len(small_fonts) == 1 and ".brand-sub" in next(
+                  (ln for ln in css_code.splitlines() if "font: 9px" in ln), ""),
+              str(small_fonts))
+        check("R215 secondary text and badge text stay above 4.5:1 contrast in both themes",
+              "--muted2: #5c6c79" in css_code and "--badge-tint: 42%" in css_code
+              and "--badge-tint: 65%" in css_code
+              and "mark.flag-hl" in css_code and "color: #7ee2b8" not in css_code
+              and "color-mix(in srgb, var(--green) 70%, var(--fg))" in css_code
+              and "rgba(52, 211, 153, .12)" not in css_code      # Flag 横幅的旗标值 / 小标题
+              and ".lb-table .rank-cell.top-1 { color: var(--yellow); }" in css_code,
+              "tokens")
+        ops_code215 = strip_js_comments(ops_src)
+        check("R215 difficulty grade stars use theme variables (were dark-only hex colours) and difficulty words are translated",
+              'const GRADE_COLORS = [null, "var(--grade-1)"' in ops_code215
+              and '"#34d399", "#2dd4bf"' not in ops_src
+              and "--grade-5: #a8322a" in css_code and "difficultyLabel(c.difficulty)" in static_js["static/views/board.js"]
+              and 'difficultyLabel(c.difficulty)' in detail_src)
+        app_code = strip_js_comments(static_js["static/app.js"])
+        check("R215 ready-list icons keep their meaning in both themes",
+              '[data-theme="dark"] .rdy-ic { color: #10151c; }' in css_code
+              and 'data-theme="light"] .rdy-warn .rdy-ic' not in css_code)
+        check("R215 wide tables scroll inside their own box instead of widening the page",
+              "function wrapTables(" in app_code and 'className = cols >= 5 ? "table-wrap table-wide"' in app_code
+              and ".table-wrap { max-width: 100%; overflow-x: auto;" in css_code
+              and ".table-wrap.table-wide > table { min-width: 560px; }" in css_code
+              and "new window.MutationObserver(" in app_code)
+        check("R215 overview mini-timeline fits its side column (was 7px wider than the scroll area at 1024 / 820)",
+              ".tl-mini .tl-item { grid-template-columns: 112px minmax(0, 1fr); }" in css_code
+              and detail_src.count('class="tl tl-mini"') == 2)
+        check("R215 tiny download links get a 24px target",
+              "min-width: 24px; min-height: 24px;" in css_code and 'class="dl"' in static_js["static/views/files.js"])
+        ui_code = strip_js_comments(static_js["static/ui.js"])
+        check("R215 copy works over plain http on the LAN (execCommand fallback when clipboard API is absent)",
+              "window.isSecureContext" in ui_code and "document.execCommand(\"copy\")" in ui_code
+              and 'copyText(lines.join("\\n"), "协作快照已复制到剪贴板 ✓")' in static_js["static/views/board2.js"]
+              and 'navigator.clipboard.writeText' not in strip_js_comments(detail_src))
+        check("R215 the busy bar exists and is reference-counted",
+              '<div id="globalBusy"' in index_src and "busyCount" in ui_code
+              and 'aria-busy' in ui_code)
+        check("R215 modal focus lands on a field or the dialog itself, never on the bottom Close button",
+              "querySelector(\"input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled])\")" in ui_code
+              and "preventScroll: true" in ui_code)
+        check("R215 no browser prompt() for the access token; inline input on the AI board",
+              'id="gwLoginToken"' in static_js["static/views/board2.js"]
+              and not re.search(r"(?<![\w.])(prompt|alert)\(", strip_js_comments(static_js["static/views/board2.js"]))
+              and not re.search(r"(?<![\w.])(prompt|alert)\(", strip_js_comments(static_js["static/api.js"])))
+        check("R215 browser tab title follows the page and competition",
+              "function updateTitle()" in app_code and "document.title = S.dir ?" in app_code
+              and "updateTitle();" in app_code)
+        check("R215 event stream is not opened without a competition and live items follow the timeline filter",
+              "if (!S.dir) return;" in static_js["static/sse.js"] and "setTimelineFilter" in static_js["static/sse.js"]
+              and "timelineVisible(e)" in static_js["static/sse.js"])
+        check("R215 files page is a collapsible tree that loads one directory at a time",
+              "function bindTree()" in static_js["static/views/files.js"] and "listDir(" in static_js["static/views/files.js"]
+              and "#fileTree .fkids" in css_code and "aria-expanded" in static_js["static/views/files.js"])
+        check("R215 knowledge base zero-hit list moves under the search box (was overflowing the page header)",
+              '<div id="kbZero"' in index_src and "kbZero" in static_js["static/views/kb.js"]
+              and ".kb-zero .badge {" in css_code)
+        check("R215 connections page refreshes itself while it is on screen",
+              "REFRESH_MS" in static_js["static/views/connections.js"] and "renderConnections(true)" in static_js["static/views/connections.js"])
+        check("R215 python files with no competition selected clear the old competition's lists (docs / tasks / timeline)",
+              '还没有可用的比赛' in static_js["static/views/docs.js"] and '还没有可用的比赛' in static_js["static/views/tasks.js"]
+              and '还没有可用的比赛' in static_js["static/views/timeline.js"])
+        check("R215 task output search and download are disabled until a task is selected",
+              'disabled' in index_src
+              and '["#taskOutSearch", "#taskOutDownload"].forEach' in static_js["static/views/tasks.js"])
+
         httpd.shutdown()
         print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
         return 1 if FAIL else 0

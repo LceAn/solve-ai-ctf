@@ -31,7 +31,14 @@ function handleTaskDeepLink() {
 
 export async function renderTasks() {
   handleTaskDeepLink();
-  if (!S.comp) return;
+  if (!S.comp) {
+    // R215：没选比赛时此前停在上一场比赛的内容上
+    $("#taskCase").innerHTML = "";
+    $("#taskList").innerHTML = "<p class='muted'>还没有可用的比赛。</p>";
+    $("#taskMeta").textContent = "选择左侧任务查看实时输出。";
+    $("#taskOut").textContent = "";
+    return;
+  }
   const sel = $("#taskCase");
   if (!sel.dataset.bound) {
     sel.dataset.bound = "1";
@@ -39,7 +46,9 @@ export async function renderTasks() {
     $("#taskDemo").onclick = () => startTask(true);
   }
   const chs = S.comp.challenges.filter((c) => c.case?.exists);
-  if (!sel.options.length || sel.options.length !== chs.length) {
+  // R215：按比赛重建。此前只比较题数——两场比赛题数相同就还列着上一场的题目
+  if (sel.dataset.dir !== S.dir || !sel.options.length || sel.options.length !== chs.length) {
+    sel.dataset.dir = S.dir;
     const cur = sel.value;
     sel.innerHTML = chs.map((c) => `<option value="${esc(c.slug)}">${esc(c.name)}</option>`).join("");
     if (cur && chs.some((c) => c.slug === cur)) sel.value = cur;
@@ -98,6 +107,8 @@ export async function renderTasks() {
       ${t.status === "failed" && t.slug && !String(t.slug).startsWith("env-") && t.agent !== "flag-agent" ? `<button class="small" data-retry="${esc(t.id)}">重派</button>` : ""}
     </div>`).join("") || `<div class="empty"><div class="big">🛰️</div>尚无任务：选择题目后「启动」派发求解器。</div>`;
   $$("#taskList .task-row").forEach((row) => row.onclick = () => selectTask(row.dataset.id));
+  // R215：没选任务时输出区的搜索 / 下载是两个没用的控件，置灰
+  ["#taskOutSearch", "#taskOutDownload"].forEach((id) => { $(id).disabled = !TaskUI.selected; });
   $$("#taskList button[data-retry]").forEach((b) => b.onclick = async (e) => {
     e.stopPropagation();
     const id = b.dataset.retry;

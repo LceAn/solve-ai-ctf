@@ -306,7 +306,7 @@ export function opsScoring(plat) {
       <h3>📌 难度与分值怎么算</h3>
       <p class="muted" style="margin:0">每道题可以标 1–5 星，排行榜按星级取基础分值；没标星级的题按「中等」计。
         训练进度（技能雷达、各方向覆盖率、近 7 天活跃）在「排行榜」页。
-        <a href="#" id="gotoGrades">去调整难度与分值 →</a></p>
+        <a href="#" id="gotoGrades" class="tap-link">去调整难度与分值 →</a></p>
     </div>`;
   $$("#opsBody .mode-seg").forEach((b) => b.onclick = async () => {
     if (b.dataset.isReview === "true") { setTab("timeline"); return; }
@@ -335,7 +335,9 @@ export function opsScoring(plat) {
  * 按中等计；基础分值可以直接改（competition.set_scoring），不用再去找不存在的「模式与评分」。
  */
 const GRADE_NAMES = ["", "入门", "简单", "中等", "进阶", "困难"];
-const GRADE_COLORS = ["#94a3b8", "#34d399", "#2dd4bf", "#fbbf24", "#fb923c", "#f87171"];
+// R215：星级颜色改走主题变量（workspace.css 的 --grade-1..5）——原来是一组照深色底挑的十六进制色，
+// 亮色主题下星级文字对比度只有 1.7–2.8。下标即星级，0 不用。
+const GRADE_COLORS = [null, "var(--grade-1)", "var(--grade-2)", "var(--grade-3)", "var(--grade-4)", "var(--grade-5)"];
 const DEFAULT_BASE = { 1: 100, 2: 200, 3: 300, 4: 400, 5: 500 };
 const UNGRADED_AS = 3;   // 未分级在排行榜里按这个星级计分
 

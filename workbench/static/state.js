@@ -12,8 +12,10 @@ export const S = reactive({
   slug: null,         // 当前题目 slug
   caseDir: null,      // 当前题目 case 相对目录
   result: null,       // 最近一次动作结果（ops 页展示）
-  boardQuery: localStorage.getItem("wb.boardQuery") || "",
-  boardStatus: localStorage.getItem("wb.boardStatus") || "all",
-  boardCategory: localStorage.getItem("wb.boardCategory") || "all",
+  boardQuery: "",
+  boardStatus: "all",
+  boardCategory: "all",
+  boardLayout: localStorage.getItem("wb.boardLayout") === "list" ? "list" : "cards",
+  boardSort: localStorage.getItem("wb.boardSort") || "open",
   boardGrouped: localStorage.getItem("wb.boardGrouped") === "1",
 });

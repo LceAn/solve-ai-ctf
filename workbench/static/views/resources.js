@@ -15,14 +15,14 @@ export async function renderResources() {
   body.innerHTML = `
     <div class="res-toolbar">
       <input id="resQuery" type="search" value="${esc(S.resQ)}"
-        placeholder="搜索 references / writeup / 外部链接…" aria-label="搜索资源">
+        placeholder="搜索参考资料、writeup、外部链接…" aria-label="搜索资源">
       <div class="res-kind-tabs" role="tablist" aria-label="资源类型">
         ${[["all", "全部"], ["reference", "📘 参考"], ["writeup", "📄 WP"], ["external", "🔗 外部"], ["external_kb", "📚 外部库"]].map(([k, l]) =>
           `<button data-kind="${k}" class="${S.resKind === k ? "on" : ""}" role="tab" aria-selected="${S.resKind === k}">${l}</button>`
         ).join("")}
       </div>
       <button id="resSearch" class="primary">检索</button>
-      <button id="resPrompt" class="small" title="查看已加入提示词的内容" aria-label="提示词缓冲区">提示词 (${PROMPT_BUFFER.length})</button>
+      <button id="resPrompt" class="small" title="查看已加入提示词的内容" aria-label="提示词缓冲区">提示词篮 (${PROMPT_BUFFER.length})</button>
     </div>
     <div id="resResults"></div>`;
   const q = $("#resQuery");
@@ -41,20 +41,19 @@ export async function renderResources() {
     doSearch();
   });
   $("#resPrompt").onclick = () => {
-    import("../ui.js").then(({ openModal, closeModal }) => {
-      openModal(`
-        <h3 id="modalTitle">📋 提示词缓冲区</h3>
-        <p class="muted">已加入 ${PROMPT_BUFFER.length} 字符。复制后粘贴到「知识库 / 提示词」生成器或 Agent 输入。</p>
-        <pre class="out" style="max-height:50vh">${esc(PROMPT_BUFFER) || "（空）"}</pre>
-        <div class="row" style="margin-top:10px">
-          <button id="pbCopy" class="primary">复制</button>
-          <button id="pbClear" class="small">清空</button>
-          <button id="pbClose" class="small">关闭</button>
-        </div>`);
-      $("#pbCopy").onclick = () => copyText(PROMPT_BUFFER, "提示词缓冲区");
-      $("#pbClear").onclick = () => { PROMPT_BUFFER = ""; closeModal(); renderResources(); };
-      $("#pbClose").onclick = closeModal;
-    });
+    // R215：openModal / closeModal 本来就 import 在文件头，不必再动态 import 一次
+    openModal(`
+      <h3 id="modalTitle">📋 提示词篮</h3>
+      <p class="muted">已加入 ${PROMPT_BUFFER.length} 字符。复制后粘贴到「知识库 → Agent 提示词生成」或直接发给 Agent。</p>
+      <pre class="out" style="max-height:50vh">${esc(PROMPT_BUFFER) || "（空）"}</pre>
+      <div class="row" style="margin-top:10px">
+        <button id="pbCopy" class="primary">复制</button>
+        <button id="pbClear" class="small">清空</button>
+        <button id="pbClose" class="small">关闭</button>
+      </div>`);
+    $("#pbCopy").onclick = () => copyText(PROMPT_BUFFER, "提示词篮");
+    $("#pbClear").onclick = () => { PROMPT_BUFFER = ""; closeModal(); renderResources(); };
+    $("#pbClose").onclick = closeModal;
   };
   // R213：一进来就列出全部资源。此前没有关键词就摆一个空态，还写着「点击『全部』浏览」——
   // 「全部」本来就选着，再点一下还是同一个空态
@@ -101,7 +100,7 @@ function renderResults(r, q) {
           ${h.category ? `<div class="res-meta">分类：${esc(h.category)}</div>` : ""}
           ${snippet ? `<pre class="res-snippet">${esc(snippet)}</pre>` : ""}
           <div class="res-meta">${fileLabel ? `📄 ${esc(fileLabel)}:${h.line_no ?? h.line ?? ""}` : ""}
-            ${!r.browse && h.score !== undefined ? ` · score=${h.score}` : ""}</div>
+            ${!r.browse && h.score !== undefined ? ` · 相关度 ${esc(h.score)}` : ""}</div>
           <div class="res-actions">
             <button class="small" data-prompt="${esc(title + (snippet ? "\n" + snippet : ""))}" aria-label="加入提示词">＋ 提示词</button>
             ${h.rel && h.kind === "writeup" ? `<button class="small" data-read="${esc(h.rel)}" data-title="${esc(title)}">📄 阅读</button>` : ""}
@@ -126,6 +125,6 @@ function renderResults(r, q) {
     const text = b.dataset.prompt;
     PROMPT_BUFFER += (PROMPT_BUFFER ? "\n\n---\n" : "") + text;
     toast(`已加入提示词缓冲区（${PROMPT_BUFFER.length} 字符）`, "ok");
-    $("#resPrompt").textContent = `提示词 (${PROMPT_BUFFER.length})`;
+    $("#resPrompt").textContent = `提示词篮 (${PROMPT_BUFFER.length})`;
   });
 }
