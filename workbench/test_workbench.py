@@ -3117,8 +3117,11 @@ def main() -> int:
         stale_refs = sorted(set(re.findall(r"server\.py:\d+", design_doc)))
         check("R212 env design doc has no dead server.py line references", not stale_refs, str(stale_refs))
         root_readme = (HERE.parent / "README.md").read_text(encoding="utf-8")
-        check("R212 root README says the hunter submits by default and how to turn it off",
-              "默认开启" in root_readme and "--no-autosubmit" in root_readme)
+        root_readme_zh = (HERE.parent / "README.zh-CN.md").read_text(encoding="utf-8")
+        check("R212 root README describes the default and its opt-out in English",
+              "auto-submission is ON by default" in root_readme and "--no-autosubmit" in root_readme)
+        check("R212 root README describes the default and its opt-out in Chinese",
+              "自动提交默认开启" in root_readme_zh and "--no-autosubmit" in root_readme_zh)
 
         for k, v in saved_py_env.items():
             if v is None:
