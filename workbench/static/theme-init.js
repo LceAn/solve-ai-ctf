@@ -2,22 +2,102 @@
    必须在 style.css 之前以阻塞方式加载，否则会先渲染深色再跳浅色（FOUC）。
    CSP 是 script-src 'self'，所以不能写成内联脚本。 */
 (function () {
-  var saved = null;
-  try { saved = localStorage.getItem("wb.theme"); } catch (e) { /* 隐私模式下不可用 */ }
-  var fromUrl = null;
-  try { fromUrl = new URLSearchParams(location.search).get("theme"); } catch (e) { /* ignore */ }
-  var sys = "dark";
-  try {
-    sys = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-  } catch (e) { /* ignore */ }
+  const key = "wb.theme";
+  const valid = value => ["dark", "light"].includes(value) ? value : null;
+  let media, saved, preview;
+  try { media = window.matchMedia("(prefers-color-scheme: light)"); } catch { /* default dark */ }
+  try { saved = valid(localStorage.getItem(key)); } catch { /* private browsing */ }
+  try { preview = valid(new URLSearchParams(location.search).get("theme")); } catch { /* optional */ }
 
-  var theme = (fromUrl === "light" || fromUrl === "dark")
-    ? fromUrl
-    : ((saved === "light" || saved === "dark") ? saved : sys);
+  let btn, panel, choices;
+  let temporary = false;
+  function render() {
+    const t = preview || saved || (media?.matches ? "light" : "dark");
+    document.documentElement.dataset.theme = t;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.content = t === "light" ? "#f5f6f8" : "#10151c";
+    if (!panel || !btn) return;
+    btn.querySelector(".ic").innerHTML = t === "light"
+      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>'
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20.5 14a8.5 8.5 0 0 1-10.5-10.5A8.5 8.5 0 1 0 20.5 14Z"/></svg>';
+    const mode = preview ? "链接预览" : temporary ? "仅本页" : saved ? "已保存" : "跟随系统";
+    const name = t === "light" ? "亮色" : "深色";
+    btn.title = `选择主题，当前${name}（${mode}）。Shift+点击恢复跟随系统`;
+    btn.setAttribute("aria-label", btn.title);
+    document.querySelector("#themeStatus").textContent = `${mode} · ${name}`;
+    choices.forEach(item => item.setAttribute("aria-pressed", String(
+      item.dataset.choice === (preview || saved || "system")
+    )));
+  }
 
-  document.documentElement.dataset.theme = theme;
-  var meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = theme === "light" ? "#f5f6f8" : "#10151c";
+  function choose(value) {
+    preview = null;
+    saved = valid(value);
+    temporary = false;
+    try {
+      const url = new URL(location.href);
+      if (url.searchParams.has("theme")) {
+        url.searchParams.delete("theme");
+        history.replaceState(history.state, "", url);
+      }
+    } catch { temporary = true; }
+    try {
+      if (saved) localStorage.setItem(key, saved);
+      else localStorage.removeItem(key);
+    } catch { temporary = true; }
+    render();
+    close(true);
+  }
+
+  function close(restore) {
+    panel.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+    if (restore) btn.focus({ preventScroll: true });
+  }
+
+  render();
+  if (media?.addEventListener) media.addEventListener("change", render);
+  else media?.addListener?.(render);
+  window.addEventListener("storage", event => {
+    if (event.key !== key && event.key !== null) return;
+    try {
+      if (event.storageArea && event.storageArea !== localStorage) return;
+      saved = valid(localStorage.getItem(key));
+      temporary = false;
+      render();
+    } catch { /* 保持本页选择 */ }
+  });
+  window.addEventListener("DOMContentLoaded", () => {
+    btn = document.querySelector("#themeBtn");
+    panel = document.querySelector("#themeChoices");
+    if (!btn || !panel) return;
+    choices = Array.from(panel.querySelectorAll("[data-choice]"));
+    render();
+    btn.onclick = event => {
+      if (event.shiftKey) return choose("system");
+      if (!panel.hidden) return close(true);
+      panel.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+      panel.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
+    };
+    choices.forEach(item => { item.onclick = () => choose(item.dataset.choice); });
+    const dismiss = e => {
+      if (!panel.hidden && !panel.contains(e.target) && !btn.contains(e.target)) close(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("focusin", dismiss);
+    document.addEventListener("keydown", e => {
+      if (panel.hidden || e.defaultPrevented || e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close(true);
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const offset = e.key === "ArrowUp" ? -1 : 1;
+        choices[(choices.indexOf(document.activeElement) + offset + choices.length) % choices.length].focus();
+      }
+    });
+  }, { once: true });
 })();
 
 /* 启动看门狗：app.js 是模块脚本——29 个静态资源只要有一个请求挂住（刚重启过

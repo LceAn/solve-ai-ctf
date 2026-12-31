@@ -394,3 +394,26 @@ h3 .muted { white-space: normal; }
 /* R215：连接监控的「更新于」一行；客户端标识与路径太长时在单元格内换行 */
 .conn-meta { margin: -4px 2px 12px; }
 .conn-ua, .conn-paths { min-width: 160px; overflow-wrap: anywhere; }
+
+/* 主题选项不占用窄屏工具栏，延用本工作台的表面、边框和选中色。 */
+#themeBtn { padding: 0; }
+#themeBtn .ic, #themeBtn svg { display: block; width: 18px; height: 18px; }
+.topbar-tools { position: relative; }
+#themeChoices {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 35;
+  display: grid; gap: 4px; width: min(188px, 88vw); padding: 8px;
+  background: var(--bg2); border: 1px solid var(--border2); border-radius: 12px;
+}
+#themeStatus { padding: 4px 8px; font-size: 12px; }
+#themeChoices button {
+  display: flex; align-items: center; justify-content: space-between;
+  min-height: 38px; padding: 6px 10px; color: var(--fg);
+  background: transparent; border: 1px solid transparent; border-radius: 8px;
+}
+#themeChoices button:hover { background: var(--bg3); }
+#themeChoices [aria-pressed="true"] { color: var(--accent); background: var(--accent-bg); }
+#themeChoices [aria-pressed="true"]::after { content: "✓"; }
+#themeChoices button:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+@media (pointer: coarse) {
+  #themeChoices button { min-height: 44px; }
+}

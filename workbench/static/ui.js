@@ -94,56 +94,76 @@ export async function copyText(text, label) {
 }
 
 /* ---------------- 模态框（带焦点圈闭 / Esc / 恢复焦点） ---------------- */
-let _lastFocus = null;
-let _modalKeyHandler = null;
+let dialogSession = null;
+
+function tabStops(box) {
+  return Array.from(box.querySelectorAll(
+    "a[href], button, input, select, textarea, summary, [tabindex], [contenteditable=true]"
+  )).filter(el => el.tabIndex >= 0 && !el.matches(":disabled, input[type=hidden]") &&
+    !el.closest("[inert], [hidden]") && el.getClientRects().length &&
+    getComputedStyle(el).visibility === "visible");
+}
+
+function trapKeys(e) {
+  if (e.defaultPrevented || e.isComposing) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    closeModal();
+    return;
+  }
+  if (e.key !== "Tab") return;
+  const box = $("#modalBox");
+  const stops = tabStops(box);
+  const index = stops.indexOf(document.activeElement);
+  const last = stops.length - 1;
+  if (index === -1 || (e.shiftKey ? index === 0 : index === last)) {
+    e.preventDefault();
+    (stops[e.shiftKey ? last : 0] || box).focus();
+  }
+}
 
 export function openModal(html) {
   const mask = $("#modalMask");
   const box = $("#modalBox");
-  _lastFocus = document.activeElement;
+  // 加载中 → 正文是同一个窗口，始终记住最初的触发控件。
+  if (!dialogSession) {
+    const background = $$(".skip-link, #sidebar, #sbOverlay, #mainwrap").filter(el => !el.inert);
+    dialogSession = { opener: document.activeElement, background };
+    background.forEach(el => { el.inert = true; });
+    document.addEventListener("keydown", trapKeys);
+    mask.onclick = e => { if (e.target === mask) closeModal(); };
+  }
   box.innerHTML = html;
+  const heading = box.querySelector("#modalTitle, h1, h2, h3, h4, [role=heading]");
+  if (heading) {
+    if (!heading.id) heading.id = "modalTitle";
+    mask.setAttribute("aria-labelledby", heading.id);
+    mask.removeAttribute("aria-label");
+  } else {
+    mask.removeAttribute("aria-labelledby");
+    mask.setAttribute("aria-label", "工作台对话框");
+  }
   mask.classList.remove("hidden");
-  // 焦点圈闭
-  const focusables = () => box.querySelectorAll(
-    'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
-  );
-  const focusFirst = () => {
-    // R215：有输入框就聚焦第一个输入框，否则聚焦弹窗本身，且不滚动。此前一律聚焦第一个可聚焦元素——
-    // 「快捷键与协作」里那是底部的「关闭」按钮，弹窗一打开就滚到了底，标题被顶出视野
-    const field = box.querySelector("input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled])");
-    try { (field || box).focus({ preventScroll: true }); } catch (e) { try { box.focus(); } catch (e2) {} }
-  };
-  setTimeout(focusFirst, 20);
-  if (_modalKeyHandler) document.removeEventListener("keydown", _modalKeyHandler);
-  _modalKeyHandler = (e) => {
-    if (e.key === "Escape") { closeModal(); return; }
-    if (e.key !== "Tab") return;
-    const f = focusables();
-    if (!f.length) return;
-    const first = f[0], last = f[f.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault(); last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault(); first.focus();
-    }
-  };
-  document.addEventListener("keydown", _modalKeyHandler);
-  // 点击遮罩关闭
-  mask.onclick = (e) => { if (e.target === mask) closeModal(); };
+  box.scrollTop = 0;
+  // 同步聚焦，避免快速关闭或替换后旧定时器重新抢走焦点。
+  const field = tabStops(box).find(el => el.matches("input, select, textarea"));
+  (field || box).focus({ preventScroll: true });
 }
+
 export function closeModal() {
+  if (!dialogSession) return;
+  const { opener, background } = dialogSession;
+  dialogSession = null;
   const mask = $("#modalMask");
   mask.classList.add("hidden");
   mask.onclick = null;
-  if (_modalKeyHandler) {
-    document.removeEventListener("keydown", _modalKeyHandler);
-    _modalKeyHandler = null;
-  }
-  // 恢复触发元素焦点
-  if (_lastFocus && typeof _lastFocus.focus === "function") {
-    try { _lastFocus.focus(); } catch (e) {}
-    _lastFocus = null;
-  }
+  document.removeEventListener("keydown", trapKeys);
+  background.forEach(el => { el.inert = false; });
+  if (opener?.isConnected) opener.focus({ preventScroll: true });
+  // 让当前点击处理器读完表单，随后清空隐藏内容。不能清掉同步打开的新窗口。
+  Promise.resolve().then(() => {
+    if (!dialogSession) $("#modalBox").replaceChildren();
+  });
 }
 
 /* ---------------- 骨架屏 helper ---------------- */

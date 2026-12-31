@@ -270,66 +270,6 @@ async function showAboutModal() {
   }
 }
 
-/* ---------------- 主题切换 ---------------- */
-function initTheme() {
-  const btn = $("#themeBtn");
-  if (!btn) return;
-  const systemTheme = () =>
-    (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches)
-      ? "light" : "dark";
-  const update = () => {
-    const t = document.documentElement.dataset.theme || systemTheme();
-    btn.querySelector(".ic").innerHTML = t === "light"
-      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>'
-      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20.5 14a8.5 8.5 0 0 1-10.5-10.5A8.5 8.5 0 1 0 20.5 14Z"/></svg>';
-    const following = !localStorage.getItem("wb.theme");
-    btn.setAttribute("aria-label",
-      `当前${t === "light" ? "亮色" : "深色"}主题，点击切换${following ? "（Shift+点击恢复跟随系统）" : ""}`);
-    btn.title = `切换主题${following ? " · 当前跟随系统（Shift+点击可保持跟随）" : "（Shift+点击恢复跟随系统）"}`;
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = t === "light" ? "#f5f6f8" : "#10151c";
-  };
-  // 首屏脚本已按（URL > 用户选择 > 系统）设好；这里兜底并同步按钮状态
-  if (!document.documentElement.dataset.theme) {
-    document.documentElement.dataset.theme = systemTheme();
-  }
-  update();
-  btn.onclick = (e) => {
-    // 清掉 URL 里的临时主题参数，否则刷新时它会盖过用户这次的选择
-    try {
-      const url = new URL(location.href);
-      if (url.searchParams.has("theme")) {
-        url.searchParams.delete("theme");
-        history.replaceState(null, "", url);
-      }
-    } catch (err) { /* ignore */ }
-    if (e.shiftKey) {                     // Shift+点击：清除手动选择，回到跟随系统
-      localStorage.removeItem("wb.theme");
-      document.documentElement.dataset.theme = systemTheme();
-      update();
-      return;
-    }
-    const cur = document.documentElement.dataset.theme || systemTheme();
-    const next = cur === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    localStorage.setItem("wb.theme", next);
-    update();
-  };
-  // 跟随系统主题变化（仅当用户未显式设置过）
-  if (window.matchMedia) {
-    window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", (e) => {
-      if (!localStorage.getItem("wb.theme")) {
-        document.documentElement.dataset.theme = e.matches ? "light" : "dark";
-        update();
-      }
-    });
-  }
-}
-
-/* ---------------- 数据加载 ---------------- */
-// 主题在 module 顶层立即应用（比 boot 早，缩短 light 用户从 dark 到 light 的闪烁）
-initTheme();
-
 /* ---------------- 目录监听 ---------------- */
 // 页面开着时往 比赛/ 里放了新的「分类/题目」目录，不必刷新页面——回到页面或 15 秒内
 // 横幅自动出现，新出现的一流目录同步补进下拉。逻辑在 folder-watch.js（纯函数，有单测）。
@@ -492,6 +432,7 @@ async function boot() {
   const sbOverlay = $("#sbOverlay");
   if (sbOverlay) sbOverlay.onclick = closeDrawer;
   document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.defaultPrevented || !$("#modalMask").classList.contains("hidden")) return;
     if (e.key === "Escape") closeDrawer();
     if (e.key !== "Tab" || !document.body.classList.contains("drawer-open")) return;
     const focusable = $$("#sidebar button:not([hidden]):not([disabled])").filter((el) => el.getClientRects().length);
@@ -670,6 +611,7 @@ function updateTitle() {
 
 /* ---------------- 快捷键与帮助 ---------------- */
 document.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.defaultPrevented || !$("#modalMask").classList.contains("hidden")) return;
   if (e.altKey && e.key >= "1" && e.key <= "9") {
     const btn = $$("#tabs button")[parseInt(e.key, 10) - 1];
     if (btn) { e.preventDefault(); setTab(btn.dataset.tab); }
