@@ -3544,8 +3544,10 @@ def main() -> int:
               '<div id="globalBusy"' in index_src and "busyCount" in ui_code
               and 'aria-busy' in ui_code)
         check("R215 modal focus lands on a field or the dialog itself, never on the bottom Close button",
-              "querySelector(\"input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled])\")" in ui_code
-              and "preventScroll: true" in ui_code)
+              'tabStops(box).find(el => el.matches("input, select, textarea"))' in ui_code
+              and 'el.getClientRects().length' in ui_code
+              and 'el.matches(":disabled, input[type=hidden]")' in ui_code
+              and "(field || box).focus({ preventScroll: true })" in ui_code)
         check("R215 no browser prompt() for the access token; inline input on the AI board",
               'id="gwLoginToken"' in static_js["static/views/board2.js"]
               and not re.search(r"(?<![\w.])(prompt|alert)\(", strip_js_comments(static_js["static/views/board2.js"]))

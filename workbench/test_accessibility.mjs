@@ -95,6 +95,12 @@ test("modal replacement keeps the original opener, isolates focus and clears sta
   key({ key: "Escape", isComposing: true });
   assert.equal(main.inert, true);
 
+  const field = el({ matches: sel => sel === "input, select, textarea" });
+  const hiddenField = el({ matches: field.matches, getClientRects: () => [] });
+  nodes = [hiddenField, first, field, last];
+  openModal("form");
+  assert.equal(document.activeElement, field);
+
   nodes = [hidden, first, last, hidden];
   openModal("content");
   key({ ...tab, shiftKey: true });

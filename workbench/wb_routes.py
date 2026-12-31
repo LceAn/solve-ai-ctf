@@ -75,7 +75,8 @@ API_HELP = {
         "GET /api/gateway/usage": "模型网关按任务聚合的用量报表（bytes/requests/活跃令牌）",
     },
     "write": {
-        "POST /api/action": "白名单动作（competition.init / competition.set_docs / docs.write / challenge.register / "
+        "POST /api/action": "白名单动作（competition.init / competition.set_docs / competition.local_judge（仅管理员） / "
+                            "docs.write / challenge.register / "
                             "case.init / case.status / case.hypothesis / case.finding / case.attempt / case.scan_flags / "
                             "case.candidate / case.candidate_add（手动登记 flag 候选） / case.validate / case.triage / "
                             "case.writeup / case.summary / submit.dryrun / submit.live / competition.prioritize / "
